@@ -1,0 +1,5 @@
+[gd_scene format=3 uid="uid://rbtrxg1ya7y5"]
+
+[node name="Node2D" type="Node2D" unique_id=1764892321]
+
+[node name="Camera2D" type="Camera2D" parent="." unique_id=683473187]
