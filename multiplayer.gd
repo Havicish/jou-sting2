@@ -9,12 +9,19 @@ var own_peer_id: int = 0
 var host_peer_id: int = 0
 var current_room_code: String = ""
 
+## Where the signaling server is: an IP or hostname, e.g. "127.0.0.1" or "something-8080.app.github.dev".
+## The manager picks ws:// vs wss:// (and http:// vs https://) for you. See _get_signaling_url().
 @export var main_ip_addr: String = "127.0.0.1"
-@export var signaling_url: String = "ws://" + main_ip_addr + ":8080"
-@export var turn_credentials_endpoint: String = "http://" + main_ip_addr + ":8080/turn-credentials"
+## Server port, used for local addresses. Hosted addresses (like Codespaces) are served on the normal HTTPS port instead.
+@export var port: int = 8080
+## Leave empty to build the URL from main_ip_addr. Set it only to force an exact URL (turns off auto ws/wss).
+@export var signaling_url: String = ""
+## Leave empty to build the URL from main_ip_addr. Set it only to force an exact URL.
+@export var turn_credentials_endpoint: String = ""
 @export var turn_credentials_ttl_seconds: int = 86400
 @export var turn_credentials_refresh_seconds: int = 300
-@export var turn_server_url: String = "turn:" + main_ip_addr + ":3478"
+## Leave empty to auto-pick: "turn:<main_ip_addr>:3478" for local addresses, none for hosted ones.
+@export var turn_server_url: String = ""
 @export var turn_username: String = "demo"
 @export var turn_password: String = "demo"
 @export var ice_servers: Array = [
@@ -63,6 +70,10 @@ var _host_left_subscribers: Array[Callable] = []
 var _host_left_notified: bool = false
 var _disconnected_subscribers: Array[Callable] = []
 
+# Whether we're currently using wss:// / https:// (auto-picked, and flipped once if the first try can't connect).
+var _use_secure: bool = false
+var _scheme_fallback_tried: bool = false
+
 var _next_transport_message_id: int = 1
 var _pending_ack_messages: Dictionary = {}
 var _seen_transport_message_ids: Dictionary = {}
@@ -79,8 +90,9 @@ var _room_peer_ids: Array[int] = []
 func _ready() -> void:
   set_process(true)
   add_child(_turn_http_request)
+  _use_secure = not _is_local_address(_parse_address()["host"])
   _debug_log("ready", {
-    "signaling_url": signaling_url
+    "signaling_url": _get_signaling_url()
   })
 
 
@@ -109,6 +121,93 @@ func _process(_delta: float) -> void:
   _retry_pending_ack_messages()
 
 
+## Splits main_ip_addr into {host, port}. Accepts a bare host ("127.0.0.1"), a host with a port ("10.0.0.5:9000"),
+## or a full URL ("https://example.com/"). port is 0 if none was given.
+func _parse_address() -> Dictionary:
+  var address := main_ip_addr.strip_edges()
+
+  var scheme_end := address.find("://")
+  if scheme_end != -1:
+    address = address.substr(scheme_end + 3)
+
+  var path_start := address.find("/")
+  if path_start != -1:
+    address = address.substr(0, path_start)
+
+  var host := address
+  var explicit_port := 0
+  var colon := address.rfind(":")
+  if colon != -1 and address.count(":") == 1:
+    host = address.substr(0, colon)
+    explicit_port = int(address.substr(colon + 1))
+
+  return {"host": host, "port": explicit_port}
+
+
+## Returns true for addresses on your own machine or network (localhost, 127.x, 10.x, 192.168.x, 172.16-31.x, *.local).
+## Those are plain ws:// / http://. Anything else is treated as a hosted address, which uses wss:// / https://.
+func _is_local_address(host: String) -> bool:
+  var h := host.to_lower()
+  if h == "localhost" or h == "::1" or h.ends_with(".local"):
+    return true
+  if h.begins_with("127.") or h.begins_with("10.") or h.begins_with("192.168."):
+    return true
+  if h.begins_with("172."):
+    var parts := h.split(".")
+    if parts.size() > 1:
+      var second := int(parts[1])
+      return second >= 16 and second <= 31
+  return false
+
+
+## ":port" to add to a URL, or "" for none. An explicit port in main_ip_addr always wins. Hosted wss:// addresses use
+## the normal HTTPS port, so they get none. Everything else uses the port variable.
+func _port_suffix() -> String:
+  var explicit_port := int(_parse_address()["port"])
+  if explicit_port != 0:
+    return ":%d" % explicit_port
+  if _use_secure and not _is_local_address(_parse_address()["host"]):
+    return ""
+  return ":%d" % port
+
+
+## The WebSocket URL to connect to. signaling_url wins if you set it. Otherwise it's built from main_ip_addr:
+## local address -> ws://host:port, hosted address -> wss://host. If the first try can't connect, the other one
+## (ws <-> wss) is tried once automatically.
+func _get_signaling_url() -> String:
+  if not signaling_url.strip_edges().is_empty():
+    return signaling_url.strip_edges()
+  return "%s://%s%s" % ["wss" if _use_secure else "ws", _parse_address()["host"], _port_suffix()]
+
+
+## The URL for fetching TURN credentials. turn_credentials_endpoint wins if you set it. Otherwise it's built from
+## main_ip_addr with the same http / https choice as the signaling connection.
+func _get_turn_credentials_endpoint() -> String:
+  if not turn_credentials_endpoint.strip_edges().is_empty():
+    return turn_credentials_endpoint.strip_edges()
+  return "%s://%s%s/turn-credentials" % ["https" if _use_secure else "http", _parse_address()["host"], _port_suffix()]
+
+
+## The self-hosted TURN server to fall back on. turn_server_url wins if you set it. Otherwise local addresses get
+## "turn:host:3478" and hosted addresses get none (a hosted server like Codespaces doesn't expose a TURN port).
+func _get_turn_server_url() -> String:
+  if not turn_server_url.strip_edges().is_empty():
+    return turn_server_url.strip_edges()
+  var host: String = _parse_address()["host"]
+  if _is_local_address(host):
+    return "turn:%s:3478" % host
+  return ""
+
+
+## Picks ws:// vs wss:// from main_ip_addr (local -> ws, hosted -> wss), unless we're already connected.
+## Called at the start of start_as_host() / start_as_client(), so changing main_ip_addr between rooms works.
+func _pick_scheme_from_address() -> void:
+  if _signal_connected:
+    return
+  _use_secure = not _is_local_address(_parse_address()["host"])
+  _scheme_fallback_tried = false
+
+
 ## The signaling socket closed without us asking it to (server went down, network dropped, or the connection attempt failed).
 ## The server drops us from our room when that happens, and reconnecting would only give us a new peer id with no room,
 ## so instead we tell subscribe_to_disconnected() listeners and reset, ready for the next start_as_host() / start_as_client().
@@ -118,6 +217,18 @@ func _on_signaling_lost() -> void:
     "was_host": is_host
   })
   _signal_connected = false
+
+  # We never got a welcome from the server, so this attempt never really connected. If the URL was auto-picked,
+  # try the other scheme (ws <-> wss) once before giving up.
+  if own_peer_id == 0 and _pending_role != "" and signaling_url.strip_edges().is_empty() and not _scheme_fallback_tried:
+    _scheme_fallback_tried = true
+    _use_secure = not _use_secure
+    _debug_log("signaling_scheme_fallback", {
+      "trying_url": _get_signaling_url()
+    })
+    _socket = WebSocketPeer.new()
+    if _connect_signaling():
+      return
 
   if not (is_host or is_client or own_peer_id != 0):
     return
@@ -176,6 +287,7 @@ func _update_webrtc_reconnects(_delta: float) -> void:
 ## Doesn't return anything. Listen with subscribe_to_started_hosting() to find out when the room exists.
 ## Once it does, current_room_code holds the code others use to join, and host_peer_id == own_peer_id.
 func start_as_host():
+  _pick_scheme_from_address()
   _mesh_ready = false
   is_host = true
   is_client = false
@@ -205,6 +317,7 @@ func start_as_client(room_code: String) -> bool:
     push_warning("Join failed: room code is empty.")
     return false
 
+  _pick_scheme_from_address()
   _join_result_ready = false
   _join_result_success = false
   _mesh_ready = false
@@ -1056,7 +1169,7 @@ func _connect_signaling() -> bool:
     _socket.close()
     _signal_connected = false
 
-  var err := _socket.connect_to_url(signaling_url)
+  var err := _socket.connect_to_url(_get_signaling_url())
   if err != OK:
     _debug_log("connect_signaling_failed", {
       "error": error_string(err)
@@ -1117,6 +1230,7 @@ func _handle_server_message(raw_message: String) -> void:
 
   match msg_type:
     "welcome":
+      _scheme_fallback_tried = false
       own_peer_id = int(msg.get("peer_id", 0))
       _send_pending_role_handshake()
     "room_check_result":
@@ -1282,7 +1396,7 @@ func _append_ttl_to_turn_endpoint(base_url: String, ttl: int) -> String:
 ## Fetches TURN/ICE server credentials from the credentials endpoint when missing, stale, or forced.
 ## If a request is already running, waits for it instead of sending another.
 func _refresh_turn_credentials_if_needed(force: bool = false) -> void:
-  var endpoint := turn_credentials_endpoint.strip_edges()
+  var endpoint := _get_turn_credentials_endpoint()
   if endpoint.is_empty():
     return
 
@@ -1415,9 +1529,10 @@ func _build_ice_config() -> Dictionary:
   if not ice_servers.is_empty():
     configured_servers = ice_servers
 
-  if not _turn_credentials_ready and not turn_server_url.strip_edges().is_empty():
+  var fallback_turn_url := _get_turn_server_url()
+  if not _turn_credentials_ready and not fallback_turn_url.is_empty():
     configured_servers.push_back({
-      "urls": [turn_server_url],
+      "urls": [fallback_turn_url],
       "username": turn_username,
       "credential": turn_password
     })
@@ -1802,6 +1917,7 @@ func _should_log_event(event: String) -> bool:
     "disconnect_from_room",
     "disconnected",
     "signaling_lost",
+    "signaling_scheme_fallback",
     "room_closed",
     "connect_signaling_started",
     "connect_signaling_failed",
