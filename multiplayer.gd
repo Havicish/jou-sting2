@@ -96,7 +96,15 @@ const _SERVER_LOG_EVENTS := [
   "ice_candidate_summary",
   "peer_state_change",
   "webrtc_initialize_failed",
+  "webrtc_environment",
   "add_peer_failed",
+  "create_offer_failed",
+  "set_remote_description_failed",
+  "set_local_description_failed",
+  "session_description_created",
+  "setting_remote_offer",
+  "setting_remote_answer",
+  "signal_payload_missing_peer",
   "webrtc_peer_reconnect_attempt"
 ]
 # peer_id -> last WebRTC connection state name we reported, so we only log changes.
@@ -641,6 +649,7 @@ func subscribe_to_peer_leave_room(callback: Callable) -> void:
 ##     "reason": String,        # "we_disconnected": you called disconnect_from_room() yourself
 ##                              # "room_closed": the host left and the server closed the room
 ##                              # "signaling_closed": the connection to the signaling server was lost or failed
+##                              # "webrtc_unavailable": WebRTC doesn't work in this build (e.g. the extension is missing)
 ##     "room_code": String,     # may be empty if you hadn't joined a room yet
 ##     "was_host": bool,
 ##     "host_peer_id": int,
@@ -1329,6 +1338,14 @@ func _handle_server_message(raw_message: String) -> void:
       if session_at_welcome != _session_id:
         return # we left / reset while waiting
 
+      # If WebRTC doesn't work in this build, no peer connection can ever form. Stop here with a clear error
+      # instead of joining a room and never connecting to anyone.
+      if not _check_webrtc_available():
+        push_error("WebRTC is not available in this build (is the WebRTC extension included in the export?).")
+        _socket.poll() # push out the diagnostics message before we close the connection
+        disconnect_from_room("webrtc_unavailable")
+        return
+
       _send_pending_role_handshake()
     "room_check_result":
       var checked_code := str(msg.get("room", ""))
@@ -1437,9 +1454,17 @@ func _handle_server_message(raw_message: String) -> void:
       })
       disconnect_from_room("room_closed")
     "error":
+      var error_message := str(msg.get("message", "Unknown error"))
+
+      # A server that doesn't know our diagnostics messages answers each one with this. It has nothing to do with
+      # joining, so don't let it fail a join that's in progress.
+      if error_message.begins_with("Unknown message type"):
+        push_warning("Signaling server error: %s" % error_message)
+        return
+
       if _pending_role == "client" and not _join_result_ready:
-        _complete_join_attempt(false, "Join failed: %s" % str(msg.get("message", "Unknown error")))
-      push_warning("Signaling server error: %s" % str(msg.get("message", "Unknown error")))
+        _complete_join_attempt(false, "Join failed: %s" % error_message)
+      push_warning("Signaling server error: %s" % error_message)
 
 
 ## Finishes a join attempt with a success or failure result, and warns on failure.
@@ -1480,6 +1505,25 @@ func _setup_webrtc_mesh() -> void:
   multiplayer.multiplayer_peer = peer
   _mesh_ready = true
   _flush_queued_signal_messages()
+
+
+## Checks that WebRTC really works in this build by creating a throwaway connection. Logs the result together with the
+## OS, Godot version and whether this is an exported build (and sends it to the server's log), because a build that is
+## missing the WebRTC extension fails here. Returns true if WebRTC is usable.
+func _check_webrtc_available() -> bool:
+  var test_rtc := WebRTCPeerConnection.new()
+  var err := test_rtc.initialize(_build_ice_config())
+  if err == OK:
+    test_rtc.close()
+
+  _debug_log("webrtc_environment", {
+    "ok": err == OK,
+    "error": "" if err == OK else error_string(err),
+    "os": OS.get_name(),
+    "godot": str(Engine.get_version_info().get("string", "")),
+    "exported_build": not OS.has_feature("editor")
+  })
+  return err == OK
 
 
 ## Adds the ttl query parameter to the TURN credentials URL.
@@ -1718,7 +1762,12 @@ func _ensure_peer_connection(remote_peer_id: int, create_offer: bool = false) ->
   })
 
   if create_offer:
-    rtc.create_offer()
+    var offer_err := rtc.create_offer()
+    if offer_err != OK:
+      _debug_log("create_offer_failed", {
+        "remote_peer_id": remote_peer_id,
+        "error": error_string(offer_err)
+      })
 
 
 ## Removes a peer from the mesh, closes its connection, and clears its queued state.
@@ -1780,7 +1829,13 @@ func _handle_signal_payload(msg: Dictionary) -> void:
         "from_peer_id": from_peer_id,
         "sdp_length": str(payload.get("sdp", "")).length()
       })
-      rtc.set_remote_description("offer", str(payload.get("sdp", "")))
+      var offer_set_err := rtc.set_remote_description("offer", str(payload.get("sdp", "")))
+      if offer_set_err != OK:
+        _debug_log("set_remote_description_failed", {
+          "from_peer_id": from_peer_id,
+          "type": "offer",
+          "error": error_string(offer_set_err)
+        })
       _remote_description_ready_by_peer[from_peer_id] = true
       _flush_pending_remote_ice_candidates(from_peer_id)
     "answer":
@@ -1788,7 +1843,13 @@ func _handle_signal_payload(msg: Dictionary) -> void:
         "from_peer_id": from_peer_id,
         "sdp_length": str(payload.get("sdp", "")).length()
       })
-      rtc.set_remote_description("answer", str(payload.get("sdp", "")))
+      var answer_set_err := rtc.set_remote_description("answer", str(payload.get("sdp", "")))
+      if answer_set_err != OK:
+        _debug_log("set_remote_description_failed", {
+          "from_peer_id": from_peer_id,
+          "type": "answer",
+          "error": error_string(answer_set_err)
+        })
       _remote_description_ready_by_peer[from_peer_id] = true
       _flush_pending_remote_ice_candidates(from_peer_id)
     "ice":
@@ -1820,7 +1881,13 @@ func _on_session_description_created(type: String, sdp: String, remote_peer_id: 
     return
 
   var rtc: WebRTCPeerConnection = _webrtc_peers[remote_peer_id]
-  rtc.set_local_description(type, sdp)
+  var local_desc_err := rtc.set_local_description(type, sdp)
+  if local_desc_err != OK:
+    _debug_log("set_local_description_failed", {
+      "remote_peer_id": remote_peer_id,
+      "type": type,
+      "error": error_string(local_desc_err)
+    })
   _debug_log("session_description_created", {
     "remote_peer_id": remote_peer_id,
     "type": type,
@@ -2066,6 +2133,11 @@ func _should_log_event(event: String) -> bool:
     "ice_config_used",
     "ice_candidate_summary",
     "peer_state_change",
+    "webrtc_environment",
+    "create_offer_failed",
+    "set_remote_description_failed",
+    "set_local_description_failed",
+    "signal_payload_missing_peer",
     "webrtc_initialize_failed",
     "turn_credentials_updated",
     "turn_credentials_request_failed",
