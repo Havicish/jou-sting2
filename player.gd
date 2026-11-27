@@ -144,6 +144,10 @@ func update(delta: float) -> void:
       "rotation": rotation,
     })
 
+  if Input.is_key_pressed(KEY_BACKSLASH):
+    print(Main.other_players.players)
+    print(Multiplayer.get_connected_players())
+
 func get_bot_action() -> Dictionary:
   var action = {
     "move": 1.0,
@@ -205,3 +209,6 @@ func render(canvas) -> void:
     var angle_start = segment_center - half_arc
     var angle_end = segment_center + half_arc
     canvas.draw_arc(position, size * 1.75, angle_start + rotation, angle_end + rotation, 32, abil_draw_color, 8)
+
+  # draw id above player
+  canvas.draw_string(ThemeDB.fallback_font, position + Vector2(-20, -size - 20), "ID: " + str(peer_id), HORIZONTAL_ALIGNMENT_LEFT, 200, 16, Color(1, 1, 1))

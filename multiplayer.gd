@@ -32,6 +32,8 @@ var current_room_code: String = ""
 @export var debug_log_to_file: bool = true
 @export var debug_log_file_path: String = "user://multiplayer_manager_debug.log"
 @export var debug_packet_drop_chance: float = 0.0
+## Sends TURN / ICE diagnostics to the signaling server so they show up in its console too (no passwords are sent).
+@export var send_diagnostics_to_server: bool = true
 
 var _socket: WebSocketPeer = WebSocketPeer.new()
 var _turn_http_request: HTTPRequest = HTTPRequest.new()
@@ -49,7 +51,7 @@ var _queued_signal_messages: Array = []
 var _pending_remote_ice_candidates: Dictionary = {}
 var _remote_description_ready_by_peer: Dictionary = {}
 
-@export var join_timeout_seconds: float = 8.0
+@export var join_timeout_seconds: float = 12.0
 @export var ack_retry_interval_seconds: float = 0.2
 @export var ack_max_retry_attempts: int = 120
 @export var ack_max_pending_seconds: float = 30.0
@@ -82,6 +84,27 @@ var _ordered_incoming_messages: Dictionary = {}
 var _webrtc_reconnect_cooldown: float = 0.0
 var _webrtc_reconnect_interval: float = 2.5
 var _last_logged_peer_state: Dictionary = {}
+# Events that get copied to the signaling server's log (see _forward_to_server). Never includes TURN usernames or passwords.
+const _SERVER_LOG_EVENTS := [
+  "turn_credentials_updated",
+  "turn_credentials_request_failed",
+  "turn_credentials_invalid_response",
+  "turn_credentials_http_error",
+  "turn_credentials_parse_error",
+  "turn_credentials_missing_ice_servers",
+  "ice_config_used",
+  "ice_candidate_summary",
+  "peer_state_change",
+  "webrtc_initialize_failed",
+  "add_peer_failed",
+  "webrtc_peer_reconnect_attempt"
+]
+# peer_id -> last WebRTC connection state name we reported, so we only log changes.
+var _last_reported_peer_state: Dictionary = {}
+# Bumped every time we leave a room, so slow async work (like fetching TURN credentials) can tell it's out of date.
+var _session_id: int = 0
+# peer_id -> true if WE send the WebRTC offer to that peer (so a reconnect doesn't make both sides offer at once).
+var _we_offer_to_peer: Dictionary = {}
 # Peer ids currently in the room with us (never includes our own id).
 var _room_peer_ids: Array[int] = []
 
@@ -90,6 +113,7 @@ var _room_peer_ids: Array[int] = []
 func _ready() -> void:
   set_process(true)
   add_child(_turn_http_request)
+  _turn_http_request.timeout = 5.0
   _use_secure = not _is_local_address(_parse_address()["host"])
   _debug_log("ready", {
     "signaling_url": _get_signaling_url()
@@ -116,6 +140,14 @@ func _process(_delta: float) -> void:
   for remote_peer_id in _webrtc_peers.keys():
     var rtc: WebRTCPeerConnection = _webrtc_peers[remote_peer_id]
     rtc.poll()
+
+    var state_name := _get_peer_connection_state_name(int(remote_peer_id))
+    if str(_last_reported_peer_state.get(remote_peer_id, "")) != state_name:
+      _last_reported_peer_state[remote_peer_id] = state_name
+      _debug_log("peer_state_change", {
+        "remote_peer_id": remote_peer_id,
+        "state": state_name
+      })
 
   _flush_pending_peer_messages()
   _retry_pending_ack_messages()
@@ -210,7 +242,7 @@ func _pick_scheme_from_address() -> void:
 
 ## The signaling socket closed without us asking it to (server went down, network dropped, or the connection attempt failed).
 ## The server drops us from our room when that happens, and reconnecting would only give us a new peer id with no room,
-## so instead we tell subscribe_to_disconnected() listeners and reset, ready for the next start_as_host() / start_as_client().
+## so instead we reset (which tells the subscribe_to_disconnected() listeners), ready for the next start_as_host() / start_as_client().
 func _on_signaling_lost() -> void:
   _debug_log("signaling_lost", {
     "room_code": current_room_code,
@@ -233,22 +265,7 @@ func _on_signaling_lost() -> void:
   if not (is_host or is_client or own_peer_id != 0):
     return
 
-  _notify_disconnected("signaling_closed")
-  disconnect_from_room()
-
-
-## Calls the disconnected subscribers with why we're no longer in a room.
-## Called before the state is reset, so room_code and was_host are still filled in.
-func _notify_disconnected(reason: String) -> void:
-  var info := {
-    "reason": reason,
-    "room_code": current_room_code,
-    "was_host": is_host,
-    "host_peer_id": host_peer_id,
-    "own_peer_id": own_peer_id
-  }
-  _debug_log("disconnected", info)
-  _notify_subscribers(_disconnected_subscribers, info)
+  disconnect_from_room("signaling_closed")
 
 
 ## Every few seconds, recreates any WebRTC peer connection that is failed, disconnected or closed.
@@ -279,7 +296,8 @@ func _update_webrtc_reconnects(_delta: float) -> void:
       "room_code": current_room_code
     })
     _remove_webrtc_peer(remote_peer_id)
-    _ensure_peer_connection(remote_peer_id, is_host or remote_peer_id == host_peer_id)
+    # Only the side that made the offer last time makes it again. If both sides offered, they'd collide.
+    _ensure_peer_connection(remote_peer_id, bool(_we_offer_to_peer.get(remote_peer_id, false)))
 
 
 ## Becomes the host: connects to the signaling server and asks it to create a room.
@@ -298,6 +316,8 @@ func start_as_host():
   })
   if not _connect_signaling():
     _debug_log("start_as_host_connect_failed")
+    # Don't stay stuck as a half-started host: tell listeners and reset.
+    disconnect_from_room("signaling_closed")
     return
 
   _send_pending_role_handshake()
@@ -362,16 +382,30 @@ func start_as_client(room_code: String) -> bool:
 ## Your subscriptions are kept, so you don't need to subscribe again for the next room.
 ## If a start_as_client() call is still waiting for a response, it finishes and returns false.
 ##
-## Nothing is fired on your own side when you call this yourself, so do any scene cleanup where you call it.
-## (If you're kicked out instead, subscribe_to_disconnected() callbacks fire.)
-## Safe to call when you're not in a room.
-func disconnect_from_room() -> void:
+## Once everything is reset, two things fire, in this order:
+##   1. subscribe_to_peer_leave_room() callbacks, once for every peer that was still in the room with you, so things
+##      like "remove other players" work the same as when a peer leaves normally. Their info has "reason": "we_disconnected".
+##   2. subscribe_to_disconnected() callbacks, once, with the details of the room you just left.
+## The disconnected callbacks only fire if you were actually in a room (or connecting to one), so calling this when
+## nothing is going on does nothing.
+##
+## reason is what the disconnected callbacks are told. Calling this yourself keeps the default "we_disconnected".
+## The manager passes "room_closed" or "signaling_closed" when it kicks you out.
+func disconnect_from_room(reason: String = "we_disconnected") -> void:
   _debug_log("disconnect_from_room", {
     "was_host": is_host,
     "was_client": is_client,
     "room_code": current_room_code,
     "own_peer_id": own_peer_id
   })
+
+  # Remember who was in the room (and the room details) so we can tell subscribers after the reset.
+  var leaving_peer_ids: Array[int] = _room_peer_ids.duplicate()
+  var left_room_code := current_room_code
+  var left_host_peer_id := host_peer_id
+  var left_own_peer_id := own_peer_id
+  var was_host_of_room := is_host
+  var was_in_session := is_host or is_client or own_peer_id != 0 or _signal_connected
 
   # Unblock a start_as_client() that's still waiting on the server.
   if _pending_role == "client" and not _join_result_ready:
@@ -418,8 +452,33 @@ func disconnect_from_room() -> void:
   _expected_next_message_ids_by_peer.clear()
   _ordered_incoming_messages.clear()
   _last_logged_peer_state.clear()
+  _we_offer_to_peer.clear()
+  _last_reported_peer_state.clear()
+  _session_id += 1
   _next_transport_message_id = 1
   _webrtc_reconnect_cooldown = 0.0
+
+  # Everyone who was in the room is now gone from our point of view. This runs after the reset so a callback
+  # can safely call start_as_host() / start_as_client() straight away.
+  for leaving_peer_id in leaving_peer_ids:
+    _notify_subscribers(_peer_leave_room_subscribers, {
+      "left_peer_id": leaving_peer_id,
+      "room_code": left_room_code,
+      "host_peer_id": left_host_peer_id,
+      "own_peer_id": left_own_peer_id,
+      "reason": "we_disconnected"
+    })
+
+  if was_in_session:
+    var disconnected_info := {
+      "reason": reason,
+      "room_code": left_room_code,
+      "was_host": was_host_of_room,
+      "host_peer_id": left_host_peer_id,
+      "own_peer_id": left_own_peer_id
+    }
+    _debug_log("disconnected", disconnected_info)
+    _notify_subscribers(_disconnected_subscribers, disconnected_info)
 
 
 ## HOST ONLY: register a callback for messages that clients send with send_to_host().
@@ -522,6 +581,31 @@ func get_room_peer_ids() -> Array[int]:
   return _room_peer_ids.duplicate()
 
 
+## Returns the peer ids of the players whose connection is actually up right now, sorted from lowest to highest.
+## Unlike get_room_peer_ids(), this leaves out peers that are in the room but still connecting (or whose connection dropped).
+## Includes your own id by default, as long as you're in a room. Pass include_self = false to get only the others.
+## Returns an empty array if you're not in a room.
+func get_connected_players(include_self: bool = true) -> Array[int]:
+  var connected: Array[int] = []
+
+  if own_peer_id == 0 or not (is_host or is_client):
+    return connected
+
+  if include_self:
+    connected.append(own_peer_id)
+
+  for room_peer_id in _room_peer_ids:
+    if not _webrtc_peers.has(room_peer_id):
+      continue
+
+    var rtc: WebRTCPeerConnection = _webrtc_peers[room_peer_id]
+    if rtc.get_connection_state() == WebRTCPeerConnection.STATE_CONNECTED and _is_rpc_target_available(room_peer_id):
+      connected.append(room_peer_id)
+
+  connected.sort()
+  return connected
+
+
 ## Builds the info dictionary passed to peer-join callbacks.
 func _make_peer_join_info(joined_peer_id: int) -> Dictionary:
   return {
@@ -543,27 +627,31 @@ func _make_peer_join_info(joined_peer_id: int) -> Dictionary:
 ##   }
 ##
 ## If the host is the peer that left, subscribe_to_host_left() callbacks fire right after these.
+##
+## It also fires, once per remaining peer, when YOU leave the room (disconnect_from_room(), or being kicked out), just before subscribe_to_disconnected().
+## In that case info has an extra "reason": "we_disconnected", and the callbacks fire after your state is reset.
 func subscribe_to_peer_leave_room(callback: Callable) -> void:
   _peer_leave_room_subscribers.append(callback)
 
 
-## Register a callback for when you get kicked out of your room without calling disconnect_from_room() yourself.
-## Use it to send the player back to the menu.
+## Register a callback for when you're no longer in a room, however that happened. Use it to send the player back to the menu.
 ##
 ## Callback signature: callback(info: Dictionary)
 ##   info = {
-##     "reason": String,        # "room_closed": the host left and the server closed the room
+##     "reason": String,        # "we_disconnected": you called disconnect_from_room() yourself
+##                              # "room_closed": the host left and the server closed the room
 ##                              # "signaling_closed": the connection to the signaling server was lost or failed
 ##     "room_code": String,     # may be empty if you hadn't joined a room yet
 ##     "was_host": bool,
 ##     "host_peer_id": int,
 ##     "own_peer_id": int
 ##   }
+## These values are from the room you just left, since the manager has already cleared its own copies.
 ##
-## This fires just before everything is reset (same reset as disconnect_from_room()), so after it you can
-## immediately call start_as_host() or start_as_client() again. It does NOT fire when you call
-## disconnect_from_room() yourself.
-## When the host leaves, subscribe_to_host_left() callbacks fire first, then these with reason "room_closed".
+## This fires after everything is reset and after the peer-leave callbacks, so you can immediately call
+## start_as_host() or start_as_client() again from inside it. It fires once per room, including when you call
+## disconnect_from_room() yourself (reason "we_disconnected").
+## When the host leaves, subscribe_to_host_left() callbacks fire first, then the peer-leave callbacks, then these with reason "room_closed".
 func subscribe_to_disconnected(callback: Callable) -> void:
   _disconnected_subscribers.append(callback)
 
@@ -1208,7 +1296,7 @@ func _send_pending_role_handshake() -> void:
 
 
 ## Handles one JSON message from the signaling server. Message types:
-##   - welcome: the server assigns us own_peer_id.
+##   - welcome: the server assigns us own_peer_id. We then fetch TURN credentials before sending the create / join request.
 ##   - room_check_result: whether the room code we asked about exists (client join step 1).
 ##   - room_created: we're the host. Sets up the mesh and fires the started-hosting subscribers.
 ##   - room_joined: we're a client. Sets up the mesh, fires the join-room subscribers, then the peer-join subscribers for each existing peer.
@@ -1232,6 +1320,15 @@ func _handle_server_message(raw_message: String) -> void:
     "welcome":
       _scheme_fallback_tried = false
       own_peer_id = int(msg.get("peer_id", 0))
+
+      # Get TURN credentials before creating or joining a room, so every peer connection is built with them.
+      # Without them only STUN is used, and players on different networks (strict routers, mobile data) can't connect.
+      # Nothing else arrives from the server until we send the handshake below, so waiting here is safe.
+      var session_at_welcome := _session_id
+      await _refresh_turn_credentials_if_needed()
+      if session_at_welcome != _session_id:
+        return # we left / reset while waiting
+
       _send_pending_role_handshake()
     "room_check_result":
       var checked_code := str(msg.get("room", ""))
@@ -1247,7 +1344,6 @@ func _handle_server_message(raw_message: String) -> void:
       _host_left_notified = false
       current_room_code = str(msg.get("room", ""))
       _setup_webrtc_mesh()
-      _refresh_turn_credentials_if_needed()
       _debug_log("room_created", {
         "room_code": current_room_code,
         "own_peer_id": own_peer_id
@@ -1264,7 +1360,6 @@ func _handle_server_message(raw_message: String) -> void:
       _host_left_notified = false
       current_room_code = str(msg.get("room", ""))
       _setup_webrtc_mesh()
-      _refresh_turn_credentials_if_needed()
       _debug_log("room_joined", {
         "room_code": current_room_code,
         "host_peer_id": host_peer_id,
@@ -1340,8 +1435,7 @@ func _handle_server_message(raw_message: String) -> void:
         "room_code": current_room_code,
         "reason": str(msg.get("reason", ""))
       })
-      _notify_disconnected("room_closed")
-      disconnect_from_room()
+      disconnect_from_room("room_closed")
     "error":
       if _pending_role == "client" and not _join_result_ready:
         _complete_join_attempt(false, "Join failed: %s" % str(msg.get("message", "Unknown error")))
@@ -1371,6 +1465,8 @@ func _setup_webrtc_mesh() -> void:
     var old_rtc: WebRTCPeerConnection = _webrtc_peers[remote_peer_id]
     old_rtc.close()
   _webrtc_peers.clear()
+  _we_offer_to_peer.clear()
+  _last_reported_peer_state.clear()
   _room_peer_ids.clear()
   _pending_peer_messages.clear()
   _pending_remote_ice_candidates.clear()
@@ -1527,7 +1623,7 @@ func _build_ice_config() -> Dictionary:
 
   var configured_servers: Array = []
   if not ice_servers.is_empty():
-    configured_servers = ice_servers
+    configured_servers = ice_servers.duplicate(true)
 
   var fallback_turn_url := _get_turn_server_url()
   if not _turn_credentials_ready and not fallback_turn_url.is_empty():
@@ -1582,8 +1678,23 @@ func _ensure_peer_connection(remote_peer_id: int, create_offer: bool = false) ->
 
   var init_err := rtc.initialize(config)
   if init_err != OK:
+    _debug_log("webrtc_initialize_failed", {
+      "remote_peer_id": remote_peer_id,
+      "error": error_string(init_err)
+    })
     push_error("Failed to initialize WebRTC peer %d" % remote_peer_id)
     return
+
+  var ice_summary: Array = []
+  for ice_server in config["iceServers"]:
+    ice_summary.append({
+      "urls": ice_server.get("urls", []),
+      "has_credentials": ice_server.has("username")
+    })
+  _debug_log("ice_config_used", {
+    "remote_peer_id": remote_peer_id,
+    "servers": ice_summary
+  })
 
   rtc.session_description_created.connect(_on_session_description_created.bind(remote_peer_id))
   rtc.ice_candidate_created.connect(_on_ice_candidate_created.bind(remote_peer_id))
@@ -1600,6 +1711,7 @@ func _ensure_peer_connection(remote_peer_id: int, create_offer: bool = false) ->
 
   _webrtc_peers[remote_peer_id] = rtc
   _remote_description_ready_by_peer[remote_peer_id] = false
+  _we_offer_to_peer[remote_peer_id] = create_offer
   _debug_log("peer_connection_added", {
     "remote_peer_id": remote_peer_id,
     "create_offer": create_offer
@@ -1628,6 +1740,7 @@ func _remove_webrtc_peer(remote_peer_id: int) -> void:
 
   rtc.close()
   _webrtc_peers.erase(remote_peer_id)
+  _last_reported_peer_state.erase(remote_peer_id)
   _pending_peer_messages.erase(remote_peer_id)
   _pending_remote_ice_candidates.erase(remote_peer_id)
   _remote_description_ready_by_peer.erase(remote_peer_id)
@@ -1646,6 +1759,10 @@ func _handle_signal_payload(msg: Dictionary) -> void:
   })
 
   if signal_type == "offer":
+    # The other side is starting over (a reconnect). A connection that already finished negotiating can't take a
+    # second offer, so rebuild ours first.
+    if _webrtc_peers.has(from_peer_id) and bool(_remote_description_ready_by_peer.get(from_peer_id, false)):
+      _remove_webrtc_peer(from_peer_id)
     _ensure_peer_connection(from_peer_id, false)
 
   if not _webrtc_peers.has(from_peer_id):
@@ -1722,6 +1839,15 @@ func _on_session_description_created(type: String, sdp: String, remote_peer_id: 
 
 ## Sends a newly found ICE candidate to the remote peer via signaling.
 func _on_ice_candidate_created(media: String, index: int, candidate_name: String, remote_peer_id: int) -> void:
+  # candidate_name looks like "candidate:... typ relay ...". host = local network, srflx = STUN, relay = TURN.
+  var candidate_type := "unknown"
+  var typ_index := candidate_name.find(" typ ")
+  if typ_index != -1:
+    candidate_type = candidate_name.substr(typ_index + 5).get_slice(" ", 0)
+  _debug_log("ice_candidate_summary", {
+    "remote_peer_id": remote_peer_id,
+    "type": candidate_type
+  })
   _debug_log("ice_candidate_created", {
     "remote_peer_id": remote_peer_id,
     "media": media,
@@ -1937,6 +2063,16 @@ func _should_log_event(event: String) -> bool:
     "rpc_message_duplicate_dropped",
     "ack_retry_exhausted",
     "dropped_stale_peer",
+    "ice_config_used",
+    "ice_candidate_summary",
+    "peer_state_change",
+    "webrtc_initialize_failed",
+    "turn_credentials_updated",
+    "turn_credentials_request_failed",
+    "turn_credentials_invalid_response",
+    "turn_credentials_http_error",
+    "turn_credentials_parse_error",
+    "turn_credentials_missing_ice_servers",
     "send_routed_dropped_debug",
     "send_to_host_blocked",
     "send_to_client_blocked",
@@ -1950,8 +2086,33 @@ func _should_log_event(event: String) -> bool:
   return false
 
 
+## Copies TURN / ICE diagnostic events to the signaling server's log, so you can see what each player's connection
+## is doing without asking them for their log file. Only events in _SERVER_LOG_EVENTS are sent, and only while the
+## signaling connection is open. The server adds our peer id and room. Long text values are cut short.
+func _forward_to_server(event: String, details: Dictionary) -> void:
+  if not send_diagnostics_to_server:
+    return
+  if not _SERVER_LOG_EVENTS.has(event):
+    return
+
+  var trimmed := {}
+  for key in details.keys():
+    var value: Variant = details[key]
+    if typeof(value) == TYPE_STRING and str(value).length() > 300:
+      value = str(value).substr(0, 300) + "..."
+    trimmed[key] = value
+
+  _send_signal({
+    "type": "log",
+    "event": event,
+    "details": trimmed
+  })
+
+
 ## Logs an event and its details to the console and/or file, if debug logging is on and the event is allowed.
 func _debug_log(event: String, details: Dictionary = {}) -> void:
+  _forward_to_server(event, details)
+
   if not debug_logs_enabled:
     return
 

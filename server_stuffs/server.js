@@ -36,6 +36,8 @@ function sanitizeIceServers(rawIceServers) {
 	}
 
 	const out = [];
+	const keptUrls = [];
+	const droppedUrls = [];
 	for (const entry of rawIceServers) {
 		if (!entry || typeof entry !== "object") {
 			continue;
@@ -47,6 +49,8 @@ function sanitizeIceServers(rawIceServers) {
 		} else if (typeof entry.urls === "string") {
 			urls = [entry.urls];
 		}
+
+		const receivedUrls = urls.slice();
 
 		urls = urls.filter((url) => {
 			if (url.startsWith("stun:")) {
@@ -62,6 +66,9 @@ function sanitizeIceServers(rawIceServers) {
 			urls = urls.filter((url) => !url.includes(":53?"));
 		}
 
+		keptUrls.push(...urls);
+		droppedUrls.push(...receivedUrls.filter((url) => !urls.includes(url)));
+
 		if (urls.length === 0) {
 			continue;
 		}
@@ -75,6 +82,12 @@ function sanitizeIceServers(rawIceServers) {
 		}
 		out.push(normalized);
 	}
+
+	logEvent("turn_urls_filtered", {
+		kept: keptUrls,
+		dropped: droppedUrls,
+		filterPort53: FILTER_PORT_53
+	});
 
 	return out;
 }
@@ -142,14 +155,33 @@ function requestCloudflareTurnCredentials(ttl) {
 async function getTurnCredentials(ttl) {
 	const now = Date.now();
 	if (cachedTurnPayload && (now - cachedTurnPayloadAt) < (CF_TURN_CACHE_SECONDS * 1000)) {
+		logEvent("turn_credentials_cache_hit", {
+			ageSeconds: Math.round((now - cachedTurnPayloadAt) / 1000)
+		});
 		return cachedTurnPayload;
 	}
 
+	logEvent("turn_credentials_cache_miss", { requestedTtl: ttl });
+
+	const startedAt = Date.now();
 	const cfResponse = await requestCloudflareTurnCredentials(ttl);
+	logEvent("turn_credentials_cloudflare_ok", {
+		durationMs: Date.now() - startedAt,
+		// Tells us if Cloudflare sent a list (what we expect) or something else.
+		iceServersType: Array.isArray(cfResponse.iceServers) ? "array" : typeof cfResponse.iceServers,
+		rawServerCount: Array.isArray(cfResponse.iceServers) ? cfResponse.iceServers.length : null
+	});
+
 	const iceServers = sanitizeIceServers(cfResponse.iceServers);
 	if (iceServers.length === 0) {
 		throw new Error("Cloudflare TURN API returned no usable ICE servers.");
 	}
+
+	logEvent("turn_credentials_ready", {
+		iceServerCount: iceServers.length,
+		urls: iceServers.flatMap((server) => server.urls),
+		withCredentials: iceServers.filter((server) => server.username && server.credential).length
+	});
 
 	const payload = {
 		iceServers
@@ -181,9 +213,12 @@ const httpServer = http.createServer(async (req, res) => {
 
 	if (method === "GET" && url.pathname === "/turn-credentials") {
 		const requestedTtl = Number(url.searchParams.get("ttl") || CF_TURN_DEFAULT_TTL);
+		const clientIp = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
+		logEvent("turn_credentials_requested", { clientIp, requestedTtl });
 		try {
 			const payload = await getTurnCredentials(requestedTtl);
 			writeJson(res, 200, payload);
+			logEvent("turn_credentials_served", { clientIp, iceServerCount: payload.iceServers.length });
 		} catch (error) {
 			logEvent("turn_credentials_error", { error: error.message });
 			writeJson(res, 500, { error: error.message });
@@ -201,7 +236,7 @@ let nextClientId = 1;
 // roomName -> { hostId: number | null, clients: Set<number> }
 const rooms = new Map();
 
-// clientId -> { socket: WebSocket, room: string | null }
+// clientId -> { socket: WebSocket, room: string | null, logWindowStart: number, logCount: number }
 const clients = new Map();
 
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXY23456789";
@@ -535,6 +570,60 @@ function handleSignal(clientId, payload) {
 	});
 }
 
+const CLIENT_LOG_MAX_PER_MINUTE = 300;
+const CLIENT_LOG_MAX_DETAILS_CHARS = 2000;
+const SECRET_KEYS = new Set(["username", "credential", "password", "token"]);
+
+// Clients shouldn't send secrets, but strip them anyway so they never end up in the server logs.
+function redactSecrets(value) {
+	if (Array.isArray(value)) {
+		return value.map(redactSecrets);
+	}
+	if (value && typeof value === "object") {
+		const out = {};
+		for (const [key, inner] of Object.entries(value)) {
+			out[key] = SECRET_KEYS.has(key.toLowerCase()) ? "[redacted]" : redactSecrets(inner);
+		}
+		return out;
+	}
+	return value;
+}
+
+// Diagnostics sent by the game client (TURN credential fetches, ICE candidates, connection states, ...).
+function handleClientLog(clientId, payload) {
+	const client = clients.get(clientId);
+	if (!client) {
+		return;
+	}
+
+	const now = Date.now();
+	if (now - client.logWindowStart > 60000) {
+		client.logWindowStart = now;
+		client.logCount = 0;
+	}
+	client.logCount += 1;
+
+	if (client.logCount > CLIENT_LOG_MAX_PER_MINUTE) {
+		if (client.logCount === CLIENT_LOG_MAX_PER_MINUTE + 1) {
+			logEvent("client_log_rate_limited", { peerId: clientId });
+		}
+		return;
+	}
+
+	const event = String(payload.event || "unknown").slice(0, 64);
+	let details = JSON.stringify(redactSecrets(payload.details ?? {}));
+	if (details.length > CLIENT_LOG_MAX_DETAILS_CHARS) {
+		details = `${details.slice(0, CLIENT_LOG_MAX_DETAILS_CHARS)}...(truncated)`;
+	}
+
+	logEvent("client_log", {
+		peerId: clientId,
+		room: client.room,
+		event,
+		details
+	});
+}
+
 function handleMessage(clientId, rawData) {
 	let payload;
 	try {
@@ -563,6 +652,9 @@ function handleMessage(clientId, rawData) {
 		case "signal":
 			handleSignal(clientId, payload);
 			break;
+		case "log":
+			handleClientLog(clientId, payload);
+			break;
 		default:
 			logEvent("unknown_message_type", {
 				peerId: clientId,
@@ -582,7 +674,9 @@ wss.on("connection", (socket) => {
 
 	clients.set(clientId, {
 		socket,
-		room: null
+		room: null,
+		logWindowStart: Date.now(),
+		logCount: 0
 	});
 
 	send(socket, {

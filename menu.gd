@@ -7,6 +7,7 @@ var is_visible: bool = false
 var viewport: Viewport
 var last_button_down: bool = false
 var last_window_size: Vector2 = Vector2.ZERO
+var dropdown: Dropdown = null
 
 # Controls
 var toggle_menu_key = KEY_ESCAPE
@@ -20,7 +21,7 @@ func _init(_viewport: Viewport) -> void:
   box.name = "Main Box"
   objects.append(box)
 
-  var dropdown = Dropdown.new()
+  dropdown = Dropdown.new()
   dropdown.position = Vector2(-100, -25)
   dropdown.options = ["Room Stuff", "Abilities", "Settings"]
   dropdown.on_change = Callable(self, "_on_dropdown_changed")
@@ -45,7 +46,11 @@ func update(delta: float) -> void:
 
   for obj in objects:
     if obj.has_method("update"):
-      obj.update(delta, viewport)
+      if obj.name in dropdown.options:
+        if dropdown.options[dropdown.selected_index] == obj.name:
+          obj.update(delta, viewport)
+      else:
+        obj.update(delta, viewport)
 
   var window_size = viewport.get_visible_rect().size
   if window_size != last_window_size:
@@ -61,7 +66,11 @@ func render(canvas) -> void:
 
   for obj in objects:
     if obj.has_method("render"):
-      obj.render(canvas)
+      if obj.name in dropdown.options:
+        if dropdown.options[dropdown.selected_index] == obj.name:
+          obj.render(canvas)
+      else:
+        obj.render(canvas)
 
 func get_object_by_name(_name: String) -> Object:
   for obj in objects:
@@ -75,10 +84,9 @@ func window_resize(size: Vector2) -> void:
     box.size = Vector2(size.x / 4, size.y / 1.5)
     box.position = -box.size / 2
 
-  var dropdown = get_object_by_name("Main Dropdown")
   if dropdown:
     dropdown.position = Vector2(-100, -25)
     if box:
       dropdown.size = Vector2(box.size.x / 1.5, 50)
-      dropdown.text_size = dropdown.size.y / 2
+      dropdown.text_size = int(dropdown.size.y / 2.0)
       dropdown.position = Vector2(-dropdown.size.x / 2, -box.size.y / 2 + 10)

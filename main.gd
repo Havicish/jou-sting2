@@ -8,6 +8,14 @@ var player: Player = Player.new(camera, arena, other_players)
 
 var deltas = []
 
+var abilities = [
+  AbilDash.new(arena, null),
+  AbilBackDash.new(arena, null),
+  AbilSpin.new(arena, null),
+  AbilSidestep.new(arena, null),
+  AbilShoot.new(arena, null),
+]
+
 func _ready() -> void:
   arena.add_object(player)
   player.is_client = true

@@ -7,6 +7,7 @@ const DEFAULT_JOIN_HINT: String = "Enter Room Code"
 var host_button = GameButton.new()
 var join_code_input = TextInput.new()
 var ip_addr_input = TextInput.new()
+var leave_room_button = GameButton.new()
 
 # The address the manager started with (from the Inspector). Used when the IP box is empty.
 var _default_address: String = ""
@@ -15,7 +16,7 @@ var _default_address: String = ""
 var _busy: bool = false
 
 func _init() -> void:
-  name = "RoomStuffMenu"
+  name = "Room Stuff"
 
   host_button.text = "Host Room"
   host_button.size = Vector2(200, 50)
@@ -34,6 +35,11 @@ func _init() -> void:
   ip_addr_input.hint = "Enter IP address or URL (127.0.0.1 by default)"
   ip_addr_input.on_submit = Callable(self, "_on_ip_addr_entered")
 
+  leave_room_button.text = "Leave Room"
+  leave_room_button.size = Vector2(200, 50)
+  leave_room_button.position = Vector2(-leave_room_button.size.x / 2, ip_addr_input.position.y + ip_addr_input.size.y + 10)
+  leave_room_button.on_click = Callable(self, "_on_leave_room_pressed")
+
   _default_address = Multiplayer.main_ip_addr
   Multiplayer.subscribe_to_started_hosting(_on_started_hosting)
   Multiplayer.subscribe_to_disconnected(_on_disconnected)
@@ -45,6 +51,7 @@ func update(delta: float, viewport) -> void:
   host_button.update(delta, viewport)
   join_code_input.update(delta, viewport)
   ip_addr_input.update(delta, viewport)
+  leave_room_button.update(delta, viewport)
 
 func render(canvas) -> void:
   if not canvas:
@@ -53,6 +60,13 @@ func render(canvas) -> void:
   host_button.render(canvas)
   join_code_input.render(canvas)
   ip_addr_input.render(canvas)
+  leave_room_button.render(canvas)
+
+func _on_leave_room_pressed() -> void:
+  if not Multiplayer.is_host and not Multiplayer.is_client:
+    return
+
+  Multiplayer.disconnect_from_room()
 
 # Copies whatever is in the IP box into the manager (or restores the default if it's empty).
 # Called right before hosting / joining, so you don't have to press Enter in the IP box first.
@@ -82,12 +96,9 @@ func _on_started_hosting(info: Dictionary) -> void:
   join_code_input.text = info["room_code"]
 
 # Fires when we get kicked out of a room, or the server can't be reached.
-func _on_disconnected(info: Dictionary) -> void:
+func _on_disconnected(_info: Dictionary) -> void:
   _busy = false
-  if info["reason"] == "room_closed":
-    _show_status("The host left")
-  else:
-    _show_status("Couldn't reach the server")
+  join_code_input.text = ""
 
 func _on_join_code_entered(code: String) -> void:
   if _busy or Multiplayer.is_host or Multiplayer.is_client:

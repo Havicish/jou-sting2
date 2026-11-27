@@ -9,8 +9,13 @@ var push_force: float = 2.0
 func add_object(obj) -> void:
   objects.append(obj)
 
+func remove_object(obj) -> void:
+  objects.erase(obj)
+
 func update(delta: float) -> void:
   for obj in objects:
+    if obj.name != "":
+      print(obj.name)
     if "update" in obj:
       obj.update(delta)
   for obj in objects:
