@@ -36,7 +36,7 @@ func _init(_camera: Camera, _arena: Arena, _other_players: OtherPlayers) -> void
   other_players = _other_players
 
   abilities.append(AbilDash.new(arena, self))
-  abilities.append(AbilDash.new(arena, self))
+  abilities.append(AbilShoot.new(arena, self))
 
   if Multiplayer.is_client:
     Multiplayer.subscribe_to_host_messages(_on_client_network_update)
@@ -53,6 +53,9 @@ func _on_client_network_update(_host_id: int, data: Dictionary) -> void: # clien
     player.position = data["position"]
   if data.has("rotation"):
     player.rotation = data["rotation"]
+  if data.has("cooldowns"):
+    for i in range(player.abilities.size()):
+      player.abilities[i].set_cooldown_remaining_normalized(data["cooldowns"][i])
 
 func _on_host_network_update(from_peer_id: int, data: Dictionary) -> void: # host sided
   var send_to_clients = {"type": "player_movement", "peer_id": from_peer_id}
@@ -63,6 +66,10 @@ func _on_host_network_update(from_peer_id: int, data: Dictionary) -> void: # hos
   if data.has("rotation"):
     other_players.players[from_peer_id].rotation = data["rotation"]
     send_to_clients["rotation"] = data["rotation"]
+  if data.has("cooldowns"):
+    for i in range(other_players.players[from_peer_id].abilities.size()):
+      other_players.players[from_peer_id].abilities[i].set_cooldown_remaining_normalized(data["cooldowns"][i])
+    send_to_clients["cooldowns"] = data["cooldowns"]
 
   for other_peer_id in other_players.players.keys():
     if other_peer_id != from_peer_id:
@@ -130,11 +137,15 @@ func update(delta: float) -> void:
       position = Vector2(randf_range(-arena.size.x / 2, arena.size.x / 2), randf_range(-arena.size.y / 2, arena.size.y / 2))
       last_hit_by = null
 
+  var cooldowns = []
+  for ability in abilities:
+    cooldowns.append(ability.get_cooldown_remaining_normalized())
   if Multiplayer.is_client and is_client:
     Multiplayer.send_to_host({
       "type": "player_movement",
       "position": position,
       "rotation": rotation,
+      "cooldowns": cooldowns,
     })
   if Multiplayer.is_host and is_client:
     Multiplayer.send_to_all_clients({
@@ -142,6 +153,7 @@ func update(delta: float) -> void:
       "peer_id": peer_id,
       "position": position,
       "rotation": rotation,
+      "cooldowns": cooldowns,
     })
 
   if Input.is_key_pressed(KEY_BACKSLASH):

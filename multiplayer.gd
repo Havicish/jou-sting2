@@ -1341,7 +1341,7 @@ func _handle_server_message(raw_message: String) -> void:
       # If WebRTC doesn't work in this build, no peer connection can ever form. Stop here with a clear error
       # instead of joining a room and never connecting to anyone.
       if not _check_webrtc_available():
-        push_error("WebRTC is not available in this build (is the WebRTC extension included in the export?).")
+        push_error("WebRTC is not working in this build: it can't create peer connections (is the WebRTC extension included in the export?).")
         _socket.poll() # push out the diagnostics message before we close the connection
         disconnect_from_room("webrtc_unavailable")
         return
@@ -1507,23 +1507,47 @@ func _setup_webrtc_mesh() -> void:
   _flush_queued_signal_messages()
 
 
-## Checks that WebRTC really works in this build by creating a throwaway connection. Logs the result together with the
-## OS, Godot version and whether this is an exported build (and sends it to the server's log), because a build that is
-## missing the WebRTC extension fails here. Returns true if WebRTC is usable.
+## Checks that WebRTC really works in this build, by doing the same two things a real room does: create a mesh peer
+## and add a connection to it (which creates its data channels). A build that is missing the WebRTC extension can pass
+## a plain initialize() and still fail here, which is why initialize() alone isn't enough.
+## Logs the result with the OS, Godot version, whether this is an exported build and which GDExtensions loaded
+## (all sent to the server's log). Returns true if WebRTC is usable.
 func _check_webrtc_available() -> bool:
   var test_rtc := WebRTCPeerConnection.new()
-  var err := test_rtc.initialize(_build_ice_config())
-  if err == OK:
+  var init_err := test_rtc.initialize(_build_ice_config())
+
+  var mesh_err: int = ERR_UNCONFIGURED
+  var add_err: int = ERR_UNCONFIGURED
+  var test_mesh := WebRTCMultiplayerPeer.new()
+  if init_err == OK:
+    mesh_err = test_mesh.create_mesh(1)
+    if mesh_err == OK:
+      add_err = test_mesh.add_peer(test_rtc, 2)
+      if add_err == OK:
+        test_mesh.remove_peer(2)
+
+  test_mesh.close()
+  if init_err == OK:
     test_rtc.close()
 
+  var ok := init_err == OK and mesh_err == OK and add_err == OK
+  var failure := ""
+  if init_err != OK:
+    failure = "initialize: %s" % error_string(init_err)
+  elif mesh_err != OK:
+    failure = "create_mesh: %s" % error_string(mesh_err)
+  elif add_err != OK:
+    failure = "add_peer: %s" % error_string(add_err)
+
   _debug_log("webrtc_environment", {
-    "ok": err == OK,
-    "error": "" if err == OK else error_string(err),
+    "ok": ok,
+    "error": failure,
     "os": OS.get_name(),
     "godot": str(Engine.get_version_info().get("string", "")),
-    "exported_build": not OS.has_feature("editor")
+    "exported_build": not OS.has_feature("editor"),
+    "loaded_extensions": Array(GDExtensionManager.get_loaded_extensions())
   })
-  return err == OK
+  return ok
 
 
 ## Adds the ttl query parameter to the TURN credentials URL.
