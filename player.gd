@@ -44,6 +44,9 @@ func _init(_camera: Camera, _arena: Arena, _other_players: OtherPlayers) -> void
     Multiplayer.subscribe_to_client_messages(_on_host_network_update)
 
 func _on_client_network_update(_host_id: int, data: Dictionary) -> void: # clients sided
+  if not data.has("type") or not data.has("peer_id"):
+    return
+
   var player = other_players.players.get(data["peer_id"], null)
 
   if not player:
@@ -67,15 +70,11 @@ func _on_client_network_update(_host_id: int, data: Dictionary) -> void: # clien
   if data.has("velocity"):
     player.velocity = data["velocity"]
   if data.has("object_to_remove"):
-    print("Removing object with network_id: ", data["object_to_remove"])
     var network_id = data["object_to_remove"]
     for obj in arena.objects:
       if not "network_id" in obj:
-        print("Object does not have network_id: ", obj)
         continue
-      print("Checking object with network_id: ", obj.network_id, obj.name)
       if "network_id" in obj and obj.network_id == network_id:
-        print("Removing object with network_id: ", obj.network_id, obj.name)
         arena.remove_object(obj)
         break
 
