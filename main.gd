@@ -8,22 +8,17 @@ var player: Player = Player.new(camera, arena, other_players)
 
 var deltas = []
 
-var abilities = [
-  AbilDash.new(arena, null),
-  AbilBackDash.new(arena, null),
-  AbilSpin.new(arena, null),
-  AbilSidestep.new(arena, null),
-  AbilShoot.new(arena, null),
-]
+var abilities = []
 
 func _ready() -> void:
   arena.add_object(player)
   player.is_client = true
-  # for i in range(10):
-  #   var bot = Player.new(camera, arena)
-  #   bot.is_bot = true
-  #   arena.add_object(bot)
   menu = Menu.new(get_viewport())
+
+  for cls in ProjectSettings.get_global_class_list():
+    if cls["class"].begins_with("Abil"):
+      var script = load(cls["path"])
+      abilities.append(script.new(arena, player))
 
 var last_delta: float = 0.0
 func _process(delta: float) -> void:

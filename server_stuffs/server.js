@@ -17,6 +17,11 @@ const CF_TURN_MIN_TTL = Number(process.env.CF_TURN_MIN_TTL || 60);
 const CF_TURN_CACHE_SECONDS = Number(process.env.CF_TURN_CACHE_SECONDS || 25);
 const FILTER_PORT_53 = String(process.env.CF_TURN_FILTER_PORT_53 || "true").toLowerCase() !== "false";
 
+// Keepalive: the server pings every client regularly. This keeps proxies (like Codespaces port forwarding) from
+// closing a quiet signaling connection, and lets us drop connections that have silently died.
+const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 20000);
+const HEARTBEAT_MAX_MISSED = Number(process.env.HEARTBEAT_MAX_MISSED || 3);
+
 let cachedTurnPayload = null;
 let cachedTurnPayloadAt = 0;
 
@@ -236,7 +241,7 @@ let nextClientId = 1;
 // roomName -> { hostId: number | null, clients: Set<number> }
 const rooms = new Map();
 
-// clientId -> { socket: WebSocket, room: string | null, logWindowStart: number, logCount: number }
+// clientId -> { socket, room, logWindowStart, logCount, connectedAt, lastMessageAt, missedPongs }
 const clients = new Map();
 
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXY23456789";
@@ -300,7 +305,8 @@ function getOrCreateRoom(roomName) {
 	if (!rooms.has(roomName)) {
 		rooms.set(roomName, {
 			hostId: null,
-			clients: new Set()
+			clients: new Set(),
+			createdAt: Date.now()
 		});
 	}
 	return rooms.get(roomName);
@@ -333,6 +339,7 @@ function closeRoom(roomName, reason) {
 	logEvent("room_closed", {
 		room: roomName,
 		reason,
+		ageSeconds: Math.round((Date.now() - room.createdAt) / 1000),
 		kickedPeers: remainingPeers.length,
 		roomCount: rooms.size
 	});
@@ -676,7 +683,10 @@ wss.on("connection", (socket) => {
 		socket,
 		room: null,
 		logWindowStart: Date.now(),
-		logCount: 0
+		logCount: 0,
+		connectedAt: Date.now(),
+		lastMessageAt: Date.now(),
+		missedPongs: 0
 	});
 
 	send(socket, {
@@ -690,10 +700,40 @@ wss.on("connection", (socket) => {
 	});
 
 	socket.on("message", (data) => {
+		const client = clients.get(clientId);
+		if (client) {
+			client.lastMessageAt = Date.now();
+		}
 		handleMessage(clientId, data);
 	});
 
-	socket.on("close", () => {
+	socket.on("pong", () => {
+		const client = clients.get(clientId);
+		if (client) {
+			client.missedPongs = 0;
+		}
+	});
+
+	socket.on("close", (code, reasonBuffer) => {
+		const client = clients.get(clientId);
+
+		// Why did this connection end? This is the first thing to look at when a room closes unexpectedly.
+		//   1000 = the client closed it on purpose      1001 = going away (page/app closing, or a proxy)
+		//   1005 = closed with no status                 1006 = dropped with no goodbye (network, proxy, sleep, crash)
+		if (client) {
+			const roomName = client.room;
+			const room = roomName ? rooms.get(roomName) : null;
+			logEvent("peer_socket_closed", {
+				peerId: clientId,
+				code,
+				reason: reasonBuffer ? reasonBuffer.toString() : "",
+				room: roomName,
+				wasHost: !!room && room.hostId === clientId,
+				connectedSeconds: Math.round((Date.now() - client.connectedAt) / 1000),
+				secondsSinceLastMessage: Math.round((Date.now() - client.lastMessageAt) / 1000)
+			});
+		}
+
 		removeClientFromRoom(clientId);
 		clients.delete(clientId);
 		logEvent("peer_disconnected", {
@@ -712,10 +752,33 @@ wss.on("connection", (socket) => {
 	});
 });
 
+setInterval(() => {
+	for (const [clientId, client] of clients) {
+		// A client that never answers our pings is gone (sleeping computer, dead network, paused debugger).
+		if (client.missedPongs >= HEARTBEAT_MAX_MISSED) {
+			logEvent("peer_heartbeat_timeout", {
+				peerId: clientId,
+				room: client.room,
+				missedPongs: client.missedPongs,
+				secondsSinceLastMessage: Math.round((Date.now() - client.lastMessageAt) / 1000)
+			});
+			client.socket.terminate();
+			continue;
+		}
+
+		client.missedPongs += 1;
+		if (client.socket.readyState === WebSocket.OPEN) {
+			client.socket.ping();
+		}
+	}
+}, HEARTBEAT_INTERVAL_MS);
+
 httpServer.listen(PORT, HOST, () => {
 	logEvent("server_started", {
 		host: HOST,
 		port: PORT,
-		turnConfigured: Boolean(CF_TURN_TOKEN_ID && CF_TURN_API_TOKEN)
+		turnConfigured: Boolean(CF_TURN_TOKEN_ID && CF_TURN_API_TOKEN),
+		heartbeatSeconds: HEARTBEAT_INTERVAL_MS / 1000,
+		heartbeatMaxMissed: HEARTBEAT_MAX_MISSED
 	});
 });

@@ -56,24 +56,98 @@ func _on_client_network_update(_host_id: int, data: Dictionary) -> void: # clien
   if data.has("cooldowns"):
     for i in range(player.abilities.size()):
       player.abilities[i].set_cooldown_remaining_normalized(data["cooldowns"][i])
+  if data.has("i_frames"):
+    player.i_frames = data["i_frames"]
+  if data.has("health"):
+    player.health = data["health"]
+  if data.has("last_hit_by"):
+    var last_hit_by_peer_id = data["last_hit_by"]
+    if other_players.players.has(last_hit_by_peer_id):
+      player.last_hit_by = other_players.players[last_hit_by_peer_id]
+  if data.has("velocity"):
+    player.velocity = data["velocity"]
+  if data.has("object_to_remove"):
+    print("Removing object with network_id: ", data["object_to_remove"])
+    var network_id = data["object_to_remove"]
+    for obj in arena.objects:
+      if not "network_id" in obj:
+        print("Object does not have network_id: ", obj)
+        continue
+      print("Checking object with network_id: ", obj.network_id, obj.name)
+      if "network_id" in obj and obj.network_id == network_id:
+        print("Removing object with network_id: ", obj.network_id, obj.name)
+        arena.remove_object(obj)
+        break
 
 func _on_host_network_update(from_peer_id: int, data: Dictionary) -> void: # host sided
+  if not data.has("type"):
+    return
+
+  if data["type"] == "player_movement":
+    _on_player_movement(from_peer_id, data)
+  if data["type"] == "player_hit":
+    var attacker_peer_id = data["attacker_peer_id"]
+    var victim_peer_id = data["victim_peer_id"]
+
+    if not other_players.players.has(attacker_peer_id) or not other_players.players.has(victim_peer_id):
+      return
+
+    var attacker = other_players.players[attacker_peer_id]
+    var victim = other_players.players[victim_peer_id]
+
+    victim.health -= 10
+    victim.i_frames = 0.5
+    victim.last_hit_by = attacker
+    victim.velocity = Vector2.UP.rotated(attacker.rotation) * 1200
+
+    Multiplayer.send_to_all_clients({
+      "type": "player_hit",
+      "peer_id": victim_peer_id,
+      "health": victim.health,
+      "i_frames": victim.i_frames,
+      "velocity": victim.velocity,
+      "last_hit_by": attacker_peer_id
+    }, true)
+  if data["type"] == "player_respawn":
+    var respawn_peer_id = data["peer_id"]
+    if not other_players.players.has(respawn_peer_id):
+      return
+
+    var respawn_player = other_players.players[respawn_peer_id]
+    respawn_player.position = data["position"]
+    respawn_player.health = data["health"]
+    respawn_player.i_frames = data["i_frames"]
+
+    Multiplayer.send_to_all_clients({
+      "type": "player_respawn",
+      "peer_id": respawn_peer_id,
+      "position": respawn_player.position,
+      "health": respawn_player.health,
+      "i_frames": respawn_player.i_frames
+    }, true)
+
+func _on_player_movement(from_peer_id: int, data: Dictionary) -> void: # host sided
   var send_to_clients = {"type": "player_movement", "peer_id": from_peer_id}
+  var player = other_players.players[from_peer_id]
 
   if data.has("position"):
-    other_players.players[from_peer_id].position = data["position"]
     send_to_clients["position"] = data["position"]
+    player.position = data["position"]
   if data.has("rotation"):
-    other_players.players[from_peer_id].rotation = data["rotation"]
     send_to_clients["rotation"] = data["rotation"]
+    player.rotation = data["rotation"]
   if data.has("cooldowns"):
-    for i in range(other_players.players[from_peer_id].abilities.size()):
-      other_players.players[from_peer_id].abilities[i].set_cooldown_remaining_normalized(data["cooldowns"][i])
     send_to_clients["cooldowns"] = data["cooldowns"]
+    for i in range(player.abilities.size()):
+      player.abilities[i].set_cooldown_remaining_normalized(data["cooldowns"][i])
+  if data.has("i_frames"):
+    send_to_clients["i_frames"] = data["i_frames"]
+    player.i_frames = data["i_frames"]
 
   for other_peer_id in other_players.players.keys():
-    if other_peer_id != from_peer_id:
-      Multiplayer.send_to_client(other_peer_id, send_to_clients)
+    if other_peer_id == from_peer_id:
+      continue
+    Multiplayer.send_to_client(other_peer_id, send_to_clients)
 
 func update(delta: float) -> void:
   var input_vector = Vector2.ZERO
@@ -103,7 +177,7 @@ func update(delta: float) -> void:
 
   if not is_bot and camera:
     # camera.rotation += (-rotation - camera.rotation) * 10.5 * delta
-    if health <= 0:
+    if health <= 0 and last_hit_by:
       camera.position += (last_hit_by.position - camera.position) * 3.5 * delta
     else:
       camera.position += (position - camera.position) * 3.5 * delta
@@ -115,27 +189,79 @@ func update(delta: float) -> void:
 
   if is_client or is_bot:
     for other in arena.objects:
-      if other is Player and other != self:
-        if other.i_frames > 0:
-          continue
-        var point_position = position + Vector2.UP.rotated(rotation) * size * 4
-        if other.position.distance_to(point_position) < other.size * 1.5:
-          other.velocity = Vector2.UP.rotated(rotation) * 2000
-          other.health -= 10
-          other.i_frames = 0.5
-          other.last_hit_by = self
+      if other == self:
+        continue
+      if not (other is Player):
+        continue
+      if other.i_frames > 0:
+        continue
+      var point_position = position + Vector2.UP.rotated(rotation) * size * 4
+      if other.position.distance_to(point_position) > other.size * 2.0:
+        continue
 
-  i_frames = max(0, i_frames - delta)
+      velocity = Vector2.UP.rotated(rotation) * -1200
+      other.i_frames = 0.5
+
+      Multiplayer.send_to_host({
+        "type": "player_hit",
+        "attacker_peer_id": peer_id,
+        "victim_peer_id": other.peer_id,
+      }, true)
+
+      if Multiplayer.is_host:
+        other.health -= 10
+        other.i_frames = 0.5
+        other.last_hit_by = self
+        other.velocity = Vector2.UP.rotated(rotation) * 1200
+
+        Multiplayer.send_to_all_clients({
+          "type": "player_hit",
+          "peer_id": other.peer_id,
+          "health": other.health,
+          "i_frames": other.i_frames,
+          "velocity": other.velocity,
+          "last_hit_by": peer_id
+        }, true)
+
+  if is_client:
+    i_frames = max(0, i_frames - delta)
 
   if health <= 0:
     health = 0
     respawn_time -= delta
+
+    velocity = Vector2.ZERO
     position = Vector2(arena.size.x + 100, arena.size.y + 100)
+
     if respawn_time <= 0:
       health = max_health
       respawn_time = 3.0
-      position = Vector2(randf_range(-arena.size.x / 2, arena.size.x / 2), randf_range(-arena.size.y / 2, arena.size.y / 2))
+
+      position = Vector2(
+        randf_range(-arena.size.x / 2, arena.size.x / 2),
+        randf_range(-arena.size.y / 2, arena.size.y / 2)
+      )
+
+      velocity = Vector2.ZERO
+      i_frames = 1.5
       last_hit_by = null
+
+    if Multiplayer.is_client:
+      Multiplayer.send_to_host({
+        "type": "player_respawn",
+        "peer_id": peer_id,
+        "position": position,
+        "health": health,
+        "i_frames": i_frames,
+      }, true)
+    elif Multiplayer.is_host:
+      Multiplayer.send_to_all_clients({
+        "type": "player_respawn",
+        "peer_id": peer_id,
+        "position": position,
+        "health": health,
+        "i_frames": i_frames,
+      }, true)
 
   var cooldowns = []
   for ability in abilities:
@@ -146,6 +272,7 @@ func update(delta: float) -> void:
       "position": position,
       "rotation": rotation,
       "cooldowns": cooldowns,
+      "i_frames": i_frames,
     })
   if Multiplayer.is_host and is_client:
     Multiplayer.send_to_all_clients({
@@ -154,6 +281,7 @@ func update(delta: float) -> void:
       "position": position,
       "rotation": rotation,
       "cooldowns": cooldowns,
+      "i_frames": i_frames,
     })
 
   if Input.is_key_pressed(KEY_BACKSLASH):
@@ -194,7 +322,7 @@ func render(canvas) -> void:
 
   if health <= 0:
     if is_client:
-      canvas.draw_string(ThemeDB.fallback_font, Vector2(-100, -100), "You Died! Respawning in: " + str(round(respawn_time)) + "s", HORIZONTAL_ALIGNMENT_CENTER, 400, 24, Color(1, 1, 1))
+      canvas.draw_string(ThemeDB.fallback_font, camera.position, "You Died! Respawning in: " + str(round(respawn_time)) + "s", HORIZONTAL_ALIGNMENT_CENTER, 400, 24, Color(1, 1, 1))
     return
 
   var draw_color = color.lerp(Color(1, 1, 1), health / 100)
@@ -216,7 +344,7 @@ func render(canvas) -> void:
   for i in range(ability_count):
     var ability = abilities[i]
     var cooldown_ratio = 1 - ability.get_cooldown_remaining_normalized()
-    var segment_center = -PI / 2 + (i + 0.5) * segment_angle
+    var segment_center = -PI / 2 - (i + 0.5) * segment_angle
     var half_arc = segment_angle * 0.5 * cooldown_ratio
     var angle_start = segment_center - half_arc
     var angle_end = segment_center + half_arc

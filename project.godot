@@ -19,6 +19,7 @@ config/icon="res://icon.svg"
 
 Multiplayer="*uid://ciiw7tcitv8jn"
 Main="*uid://dr8kgelelof8d"
+ObjectSyncing="*uid://dty3ejc5ye1b1"
 
 [display]
 

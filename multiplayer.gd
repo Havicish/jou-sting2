@@ -76,7 +76,9 @@ var _disconnected_subscribers: Array[Callable] = []
 var _use_secure: bool = false
 var _scheme_fallback_tried: bool = false
 
-var _next_transport_message_id: int = 1
+# receiving peer id -> next message id to use when sending that peer an acknowledged message.
+# Each receiver puts messages back in order using its OWN count from the sender, so ids must be counted per receiver.
+var _next_transport_message_id_by_peer: Dictionary = {}
 var _pending_ack_messages: Dictionary = {}
 var _seen_transport_message_ids: Dictionary = {}
 var _expected_next_message_ids_by_peer: Dictionary = {}
@@ -254,7 +256,10 @@ func _pick_scheme_from_address() -> void:
 func _on_signaling_lost() -> void:
   _debug_log("signaling_lost", {
     "room_code": current_room_code,
-    "was_host": is_host
+    "was_host": is_host,
+    # 1000 = closed on purpose, 1001 = going away, 1006 = dropped with no goodbye (network / proxy / sleep)
+    "close_code": _socket.get_close_code(),
+    "close_reason": _socket.get_close_reason()
   })
   _signal_connected = false
 
@@ -401,6 +406,7 @@ func start_as_client(room_code: String) -> bool:
 ## The manager passes "room_closed" or "signaling_closed" when it kicks you out.
 func disconnect_from_room(reason: String = "we_disconnected") -> void:
   _debug_log("disconnect_from_room", {
+    "reason": reason,
     "was_host": is_host,
     "was_client": is_client,
     "room_code": current_room_code,
@@ -463,7 +469,7 @@ func disconnect_from_room(reason: String = "we_disconnected") -> void:
   _we_offer_to_peer.clear()
   _last_reported_peer_state.clear()
   _session_id += 1
-  _next_transport_message_id = 1
+  _next_transport_message_id_by_peer.clear()
   _webrtc_reconnect_cooldown = 0.0
 
   # Everyone who was in the room is now gone from our point of view. This runs after the reset so a callback
@@ -742,7 +748,7 @@ func send_to_host(payload: Dictionary, require_ack: bool = false) -> bool:
 
   var final_payload := payload
   if require_ack:
-    final_payload = _wrap_transport_message(payload, true)
+    final_payload = _wrap_transport_message(payload, true, host_peer_id)
     _register_pending_ack(host_peer_id, "to_host", final_payload)
 
   _send_or_queue_peer_message(host_peer_id, "to_host", final_payload)
@@ -800,7 +806,7 @@ func send_to_client(client_peer_id: int, payload: Dictionary, require_ack: bool 
 
   var final_payload := payload
   if require_ack:
-    final_payload = _wrap_transport_message(payload, true)
+    final_payload = _wrap_transport_message(payload, true, client_peer_id)
     _register_pending_ack(client_peer_id, "to_client", final_payload)
 
   _send_or_queue_peer_message(client_peer_id, "to_client", final_payload)
@@ -856,7 +862,7 @@ func send_to_all_clients(payload: Dictionary, require_ack: bool = false) -> bool
 
     var final_payload := payload
     if require_ack:
-      final_payload = _wrap_transport_message(payload, true)
+      final_payload = _wrap_transport_message(payload, true, target_peer_id)
       _register_pending_ack(target_peer_id, "to_client", final_payload)
 
     _send_or_queue_peer_message(target_peer_id, "to_client", final_payload)
@@ -920,19 +926,21 @@ func _drop_stale_peer_reference(remote_peer_id: int) -> void:
   })
 
 
-## Returns the next unique outgoing transport message id.
-func _generate_transport_message_id() -> int:
-  var message_id := _next_transport_message_id
-  _next_transport_message_id += 1
+## Returns the next outgoing message id for one receiving peer (1, 2, 3, ... separately for each peer).
+func _generate_transport_message_id(target_peer_id: int) -> int:
+  var message_id := int(_next_transport_message_id_by_peer.get(target_peer_id, 1))
+  _next_transport_message_id_by_peer[target_peer_id] = message_id + 1
   return message_id
 
 
 ## Returns a copy of the payload with transport fields added:
-##   __msg_id__ (unique id used for acks, ordering and duplicate detection) and __ack_required__.
-## These are removed again before subscribers see the payload.
-func _wrap_transport_message(payload: Dictionary, require_ack: bool) -> Dictionary:
+##   __msg_id__ (used for acks, ordering and duplicate detection) and __ack_required__.
+## The id counts up separately for each receiving peer (target_peer_id), because each receiver delivers the messages
+## it gets in order and would wait forever for an id that was sent to someone else.
+## These fields are removed again before subscribers see the payload.
+func _wrap_transport_message(payload: Dictionary, require_ack: bool, target_peer_id: int) -> Dictionary:
   var wrapped := payload.duplicate(true)
-  wrapped["__msg_id__"] = _generate_transport_message_id()
+  wrapped["__msg_id__"] = _generate_transport_message_id(target_peer_id)
   wrapped["__ack_required__"] = require_ack
   return wrapped
 
@@ -947,6 +955,12 @@ func _strip_transport_metadata(payload: Dictionary) -> Dictionary:
   return cleaned
 
 
+## Key for the pending-ack table. Message ids repeat across peers (each peer has its own count), so the key
+## has to include which peer the message went to.
+func _pending_ack_key(target_peer_id: int, message_id: int) -> String:
+  return "%d:%d" % [target_peer_id, message_id]
+
+
 ## Tracks an outgoing message so it can be resent until the other side acknowledges it.
 func _register_pending_ack(target_peer_id: int, route: String, payload: Dictionary) -> void:
   var message_id := int(payload.get("__msg_id__", -1))
@@ -955,7 +969,7 @@ func _register_pending_ack(target_peer_id: int, route: String, payload: Dictiona
 
   var now_msec := Time.get_ticks_msec()
 
-  _pending_ack_messages[message_id] = {
+  _pending_ack_messages[_pending_ack_key(target_peer_id, message_id)] = {
     "target_peer_id": target_peer_id,
     "route": route,
     "payload": payload,
@@ -1036,7 +1050,7 @@ func _queue_ordered_transport_message(sender_peer_id: int, message_id: int, payl
 
 ## Stops retrying a message once its acknowledgement arrives.
 func _handle_ack_received(remote_peer_id: int, message_id: int) -> void:
-  _pending_ack_messages.erase(message_id)
+  _pending_ack_messages.erase(_pending_ack_key(remote_peer_id, message_id))
   _debug_log("ack_received", {
     "peer_id": remote_peer_id,
     "message_id": message_id
@@ -1050,22 +1064,23 @@ func _retry_pending_ack_messages() -> void:
 
   var now_msec := Time.get_ticks_msec()
 
-  var pending_ids: Array = _pending_ack_messages.keys()
-  for message_id in pending_ids:
-    var pending: Dictionary = _pending_ack_messages.get(int(message_id), {})
+  var pending_keys: Array = _pending_ack_messages.keys()
+  for pending_key in pending_keys:
+    var pending: Dictionary = _pending_ack_messages.get(pending_key, {})
     if pending.is_empty():
-      _pending_ack_messages.erase(message_id)
+      _pending_ack_messages.erase(pending_key)
       continue
 
     var target_peer_id := int(pending.get("target_peer_id", 0))
     var route := str(pending.get("route", "to_client"))
     var payload: Dictionary = pending.get("payload", {})
+    var message_id := int(payload.get("__msg_id__", -1))
     var retries := int(pending.get("retries", 0))
     var created_at_msec := int(pending.get("created_at_msec", now_msec))
     var next_retry_at_msec := int(pending.get("next_retry_at_msec", 0))
 
     if ack_max_pending_seconds > 0.0 and (now_msec - created_at_msec) > int(ack_max_pending_seconds * 1000.0):
-      _pending_ack_messages.erase(message_id)
+      _pending_ack_messages.erase(pending_key)
       _debug_log("ack_pending_timeout", {
         "message_id": message_id,
         "target_peer_id": target_peer_id,
@@ -1080,7 +1095,7 @@ func _retry_pending_ack_messages() -> void:
       continue
 
     if retries >= ack_max_retry_attempts:
-      _pending_ack_messages.erase(message_id)
+      _pending_ack_messages.erase(pending_key)
       _debug_log("ack_retry_exhausted", {
         "message_id": message_id,
         "target_peer_id": target_peer_id,
@@ -1093,7 +1108,22 @@ func _retry_pending_ack_messages() -> void:
       pending["retries"] = retries + 1
 
     pending["next_retry_at_msec"] = now_msec + int(max(0.05, ack_retry_interval_seconds) * 1000.0)
-    _pending_ack_messages[int(message_id)] = pending
+    _pending_ack_messages[pending_key] = pending
+
+
+## Forgets everything message-related about a peer that has really left the room: its id counters, ordering and
+## duplicate tracking, and any messages still waiting for its acknowledgement. NOT used when a connection is just being
+## rebuilt, because then both sides keep counting from where they were.
+func _forget_peer_transport_state(remote_peer_id: int) -> void:
+  _next_transport_message_id_by_peer.erase(remote_peer_id)
+  _expected_next_message_ids_by_peer.erase(remote_peer_id)
+  _seen_transport_message_ids.erase(remote_peer_id)
+  _ordered_incoming_messages.erase(remote_peer_id)
+
+  for pending_key in _pending_ack_messages.keys():
+    var pending: Dictionary = _pending_ack_messages[pending_key]
+    if int(pending.get("target_peer_id", 0)) == remote_peer_id:
+      _pending_ack_messages.erase(pending_key)
 
 
 ## Sends a message right away if the peer is connected, otherwise queues it to be sent later.
@@ -1440,6 +1470,7 @@ func _handle_server_message(raw_message: String) -> void:
           host_peer_id = 0
 
       _room_peer_ids.erase(left_peer_id)
+      _forget_peer_transport_state(left_peer_id)
       _remove_webrtc_peer(left_peer_id)
     "signal":
       if not _mesh_ready:

@@ -61,7 +61,7 @@ func get_cooldown_remaining_normalized() -> float:
 
   var current_time = Time.get_ticks_msec() / 1000.0
   var elapsed_time = current_time - last_used_time
-  return max(0.0, cooldown - elapsed_time) / cooldown
+  return min(max(0.01, cooldown - elapsed_time) / cooldown, 1.0)
 
 func set_cooldown_remaining_normalized(normalized_value: float) -> void:
   var current_time = Time.get_ticks_msec() / 1000.0
