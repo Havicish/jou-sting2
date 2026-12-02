@@ -11,10 +11,13 @@ func add_object(obj) -> void:
 
 func remove_object(obj) -> void:
   objects.erase(obj)
+  if Multiplayer.is_host and obj in ObjectSyncing.objects:
+    ObjectSyncing.remove_object(obj)
 
 func update(delta: float) -> void:
   for obj in objects:
     if "update" in obj:
+      # print(obj.update)
       obj.update(delta)
   for obj in objects:
     if "position" in obj and "velocity" in obj:
