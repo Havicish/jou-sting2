@@ -36,7 +36,10 @@ func _init(_camera: Camera, _arena: Arena, _other_players: OtherPlayers) -> void
   other_players = _other_players
 
   abilities.append(AbilDash.new(arena, self))
-  abilities.append(AbilShoot.new(arena, self))
+  var shoot = AbilShoot.new(arena, self)
+  shoot.level_up()
+  shoot.level_up()
+  abilities.append(shoot)
 
   if Multiplayer.is_client:
     Multiplayer.subscribe_to_host_messages(_on_client_network_update)

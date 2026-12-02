@@ -8,11 +8,10 @@ var starting_velocity: Vector2 = Vector2.ZERO
 var starting_time: float = 0.0
 var peer_id: int = 0
 var this_player: Player = null
-var network_id: int = 0
+var level: int = 1
 
 func _init() -> void:
   starting_time = Time.get_ticks_msec() / 1000.0
-  network_id = randi() % 1000000
 
 func update(delta: float) -> void:
   if velocity != Vector2.ZERO:
@@ -34,6 +33,26 @@ func update(delta: float) -> void:
       this_player = Main.other_players.players[peer_id]
     else:
       return
+
+  if level > 1:
+    var closest_player: Player = null
+    var closest_distance: float = 1000.0
+    for idx in Main.other_players.players:
+      var other_player: Player = Main.other_players.players[idx]
+      if other_player == null:
+        continue
+      if not ("peer_id" in other_player):
+        continue
+      if other_player.peer_id == peer_id:
+        continue
+      var distance = other_player.position.distance_to(position)
+      if distance < closest_distance:
+        closest_distance = distance
+        closest_player = other_player
+    if closest_player != null:
+      var direction = (closest_player.position - position).normalized()
+      velocity = velocity.lerp(direction * starting_velocity.length(), 0.06 * delta * 60)
+      velocity = velocity.normalized() * starting_velocity.length()
 
   if not Multiplayer.is_host:
     return
@@ -59,7 +78,6 @@ func update(delta: float) -> void:
         "health": other_player.health,
         "i_frames": other_player.i_frames,
         "velocity": other_player.velocity,
-        "object_to_remove": network_id,
       }, true)
 
       break

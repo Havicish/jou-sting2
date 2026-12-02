@@ -9,7 +9,7 @@ func _init(_arena, _player) -> void:
   player = _player
   name = "Shoot"
   description = "Shoots a projectile in the direction the player is facing."
-  cooldown = 2.0
+  cooldown = 2.5
   has_hold_option = false
   is_passive = false
   is_disabled = false
@@ -33,6 +33,7 @@ func _on_use() -> void:
     projectile.velocity = Vector2(cos(player.rotation - PI / 2), sin(player.rotation - PI / 2)) * speed
     projectile.peer_id = player.peer_id
     projectile.name = "Projectile"
+    projectile.level = level
     ObjectSyncing.add_object(projectile)
 
 func _on_level_up(_level: int) -> void:
@@ -48,4 +49,5 @@ func _on_client_message(peer_id: int, message: Dictionary) -> void:
     projectile.velocity = Vector2(cos(message["rotation"] - PI / 2), sin(message["rotation"] - PI / 2)) * speed
     projectile.peer_id = peer_id
     projectile.name = "Projectile"
+    projectile.level = level
     ObjectSyncing.add_object(projectile)

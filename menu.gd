@@ -29,6 +29,7 @@ func _init(_viewport: Viewport) -> void:
   objects.append(dropdown)
 
   objects.append(RoomStuffMenu.new())
+  objects.append(MAbilitiesMenu.new())
 
 func _on_dropdown_changed(index: int, label: String) -> void:
   print("Dropdown changed: ", index, label)

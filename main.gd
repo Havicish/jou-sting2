@@ -31,7 +31,7 @@ func _on_client_message(peer_id: int, message: Dictionary) -> void:
   elif message.has("type") and message["type"] == "pong":
     ping = time_since_last_ping
 
-func _on_host_message(peer_id: int, message: Dictionary) -> void:
+func _on_host_message(_host_id: int, message: Dictionary) -> void:
   if message.has("type") and message["type"] == "ping":
     Multiplayer.send_to_host({"type": "pong"}, false)
   elif message.has("type") and message["type"] == "pong":

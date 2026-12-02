@@ -53,11 +53,20 @@ func _enter_tree() -> void:
   Multiplayer.subscribe_to_host_messages(_on_host_message)
   Multiplayer.subscribe_to_peer_join_room(_on_peer_join)
 
+func delete_object_if_not_in_tree(obj: Node) -> bool:
+  if obj == null:
+    return true
+  if not obj.is_inside_tree():
+    remove_object(obj)
+    return true
+  return false
+
 func _on_peer_join(info: Dictionary):
   if not Multiplayer.is_host:
     return
 
   for obj in objects:
+    delete_object_if_not_in_tree(obj)
     Multiplayer.send_to_client(info["joined_peer_id"], {
       "type": "object_sync",
       "action": "add",
@@ -93,10 +102,12 @@ func _host_adding_object(cls_name: String, network_id: int, properties: Dictiona
   var script = load(cls["path"])
   var old_obj = null
   for obj in objects:
-    if obj.network_id == network_id:
+    if obj.get_meta("network_id") == network_id:
       old_obj = obj
       break
   if old_obj:
+    return
+  if delete_object_if_not_in_tree(old_obj):
     return
   var obj = script.new()
   obj.set_meta("network_id", network_id)

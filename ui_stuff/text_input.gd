@@ -41,7 +41,7 @@ var _char_key_map := {
   KEY_5: "5", KEY_6: "6", KEY_7: "7", KEY_8: "8", KEY_9: "9",
   KEY_MINUS: "-", KEY_EQUAL: "=", KEY_BRACKETLEFT: "[", KEY_BRACKETRIGHT: "]",
   KEY_SEMICOLON: ";", KEY_APOSTROPHE: "'", KEY_COMMA: ",", KEY_PERIOD: ".",
-  KEY_SLASH: "/", KEY_BACKSLASH: "\\", KEY_QUOTELEFT: "`"
+  KEY_SLASH: "/", KEY_BACKSLASH: "\\", KEY_QUOTELEFT: "`", KEY_COLON: ":"
 }
 
 var _shift_map := {
