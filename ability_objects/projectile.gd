@@ -63,9 +63,10 @@ func update(delta: float) -> void:
       continue
     if not ("peer_id" in other_player):
       continue
-    if other_player.peer_id != peer_id and other_player.position.distance_to(position) < 50.0 and other_player.i_frames <= 0:
+    if other_player.peer_id != peer_id and other_player.position.distance_to(position) < 40.0 and other_player.i_frames <= 0 and other_player.hit_cooldown <= 0 and other_player.health > 0:
       other_player.health -= 10
       other_player.i_frames = 0.5
+      other_player.hit_cooldown = 0.5
       other_player.last_hit_by = this_player
       other_player.velocity = Vector2.UP.rotated(velocity.angle() + PI / 2) * 1200
 

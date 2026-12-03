@@ -11,7 +11,7 @@ func add_object(obj) -> void:
 
 func remove_object(obj) -> void:
   objects.erase(obj)
-  if Multiplayer.is_host and obj in ObjectSyncing.objects:
+  if not Multiplayer.is_client and obj in ObjectSyncing.objects:
     ObjectSyncing.remove_object(obj)
 
 func update(delta: float) -> void:

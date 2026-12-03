@@ -14,6 +14,9 @@ var speed: float = 1600.0
 var drag: float = 0.94
 var rotation_speed: float = 6.5
 var i_frames: float = 0.0
+# Time before this player can be damaged again. Unlike i_frames, network messages never overwrite it,
+# so it reliably stops the same hit from being counted many times.
+var hit_cooldown: float = 0.0
 var arena: Arena
 var abilities: Array = []
 var wanted_abilities: Array = [AbilDash, AbilDash]
@@ -116,6 +119,11 @@ func _on_host_network_update(from_peer_id: int, data: Dictionary) -> void: # hos
 
     var attacker = other_players.players[attacker_peer_id]
     var victim = other_players.players[victim_peer_id]
+
+    # The attacker's client sends this every frame while touching, so only count one hit per cooldown.
+    if victim.hit_cooldown > 0 or victim.health <= 0:
+      return
+    victim.hit_cooldown = 0.5
 
     victim.health -= 10
     victim.i_frames = 0.5
@@ -226,7 +234,7 @@ func update(delta: float) -> void:
         continue
       if not (other is Player):
         continue
-      if other.i_frames > 0:
+      if other.i_frames > 0 or other.hit_cooldown > 0 or other.health <= 0:
         continue
       var point_position = position + Vector2.UP.rotated(rotation) * size * 4
       if other.position.distance_to(point_position) > other.size * 2.0:
@@ -234,6 +242,7 @@ func update(delta: float) -> void:
 
       velocity = Vector2.UP.rotated(rotation) * -1200
       other.i_frames = 0.5
+      other.hit_cooldown = 0.5
 
       Multiplayer.send_to_host({
         "type": "player_hit",
@@ -258,6 +267,7 @@ func update(delta: float) -> void:
 
   if is_client:
     i_frames = max(0, i_frames - delta)
+  hit_cooldown = max(0, hit_cooldown - delta)
 
   if health <= 0:
     health = 0

@@ -21,6 +21,7 @@ func _init(_arena, _player) -> void:
 
 func _on_use() -> void:
   if Multiplayer.is_client:
+    print("Sending shoot ability used message to host")
     Multiplayer.send_to_host({
       "type": "shoot_ability_used",
       "peer_id": player.peer_id,
@@ -42,8 +43,6 @@ func _on_level_up(_level: int) -> void:
 
 func _on_client_message(peer_id: int, message: Dictionary) -> void:
   if message.has("type") and message["type"] == "shoot_ability_used":
-    if player == null or player.peer_id != peer_id:
-      return
     var projectile = Projectile.new()
     projectile.position = message["position"]
     projectile.velocity = Vector2(cos(message["rotation"] - PI / 2), sin(message["rotation"] - PI / 2)) * speed

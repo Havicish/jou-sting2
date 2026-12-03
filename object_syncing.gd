@@ -29,6 +29,7 @@ func _process(delta: float) -> void:
   elif Multiplayer.is_host:
     last_update_time += delta
     if last_update_time >= 1.0 / UPDATES_PER_SECOND:
+      _prune_stale_objects()
       for obj in objects:
         var properties = _get_object_properties(obj)
         var last_properties: Dictionary = obj.get_meta("last_properties", {})
@@ -53,20 +54,22 @@ func _enter_tree() -> void:
   Multiplayer.subscribe_to_host_messages(_on_host_message)
   Multiplayer.subscribe_to_peer_join_room(_on_peer_join)
 
-func delete_object_if_not_in_tree(obj: Node) -> bool:
-  if obj == null:
-    return true
-  if not obj.is_inside_tree():
-    remove_object(obj)
-    return true
-  return false
+# Drops objects that were already destroyed (no longer in the arena) so they aren't synced or sent to new peers.
+# Synced objects are never added to the scene tree, so "is in the arena" is what means "still alive".
+func _prune_stale_objects() -> void:
+  for obj in objects.duplicate():
+    if not is_instance_valid(obj):
+      objects.erase(obj)
+    elif not Main.arena.objects.has(obj):
+      objects.erase(obj)
+      obj.queue_free()
 
 func _on_peer_join(info: Dictionary):
   if not Multiplayer.is_host:
     return
 
+  _prune_stale_objects()
   for obj in objects:
-    delete_object_if_not_in_tree(obj)
     Multiplayer.send_to_client(info["joined_peer_id"], {
       "type": "object_sync",
       "action": "add",
@@ -107,8 +110,6 @@ func _host_adding_object(cls_name: String, network_id: int, properties: Dictiona
       break
   if old_obj:
     return
-  if delete_object_if_not_in_tree(old_obj):
-    return
   var obj = script.new()
   obj.set_meta("network_id", network_id)
   for key in properties.keys():
@@ -132,6 +133,7 @@ func _host_removing_object(network_id: int) -> void:
     if obj.get_meta("network_id") == network_id:
       objects.erase(obj)
       Main.arena.remove_object(obj)
+      obj.queue_free()
       break
 
 func _host_updating_object(network_id: int, properties: Dictionary) -> void:
@@ -203,3 +205,4 @@ func remove_object(obj: Node) -> void:
       "action": "remove",
       "network_id": obj.get_meta("network_id")
     }, true)
+    obj.queue_free()
