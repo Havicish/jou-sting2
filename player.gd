@@ -16,6 +16,7 @@ var rotation_speed: float = 6.5
 var i_frames: float = 0.0
 var arena: Arena
 var abilities: Array = []
+var wanted_abilities: Array = [AbilDash, AbilDash]
 var is_bot: bool = false
 var bot_wanted_position: Vector2 = Vector2.ZERO
 var is_client: bool = false
@@ -36,10 +37,7 @@ func _init(_camera: Camera, _arena: Arena, _other_players: OtherPlayers) -> void
   other_players = _other_players
 
   abilities.append(AbilDash.new(arena, self))
-  var shoot = AbilShoot.new(arena, self)
-  shoot.level_up()
-  shoot.level_up()
-  abilities.append(shoot)
+  abilities.append(AbilDash.new(arena, self))
 
   if Multiplayer.is_client:
     Multiplayer.subscribe_to_host_messages(_on_client_network_update)
@@ -87,6 +85,28 @@ func _on_host_network_update(from_peer_id: int, data: Dictionary) -> void: # hos
 
   if data["type"] == "player_movement":
     _on_player_movement(from_peer_id, data)
+  if data["type"] == "player_respawn":
+    if not other_players.players.has(from_peer_id):
+      return
+
+    var respawn_player = other_players.players[from_peer_id]
+    respawn_player.position = data["position"]
+    respawn_player.velocity = Vector2.ZERO
+    respawn_player.health = data["health"]
+    respawn_player.i_frames = data["i_frames"]
+    respawn_player.respawn_time = 3.0
+    respawn_player.last_hit_by = null
+
+    for other_peer_id in other_players.players.keys():
+      if other_peer_id == from_peer_id or other_peer_id == Multiplayer.own_peer_id:
+        continue
+      Multiplayer.send_to_client(other_peer_id, {
+        "type": "player_respawn",
+        "peer_id": from_peer_id,
+        "position": respawn_player.position,
+        "health": respawn_player.health,
+        "i_frames": respawn_player.i_frames
+      }, true)
   if data["type"] == "player_hit":
     var attacker_peer_id = data["attacker_peer_id"]
     var victim_peer_id = data["victim_peer_id"]
@@ -109,23 +129,6 @@ func _on_host_network_update(from_peer_id: int, data: Dictionary) -> void: # hos
       "i_frames": victim.i_frames,
       "velocity": victim.velocity,
       "last_hit_by": attacker_peer_id
-    }, true)
-  if data["type"] == "player_respawn":
-    var respawn_peer_id = data["peer_id"]
-    if not other_players.players.has(respawn_peer_id):
-      return
-
-    var respawn_player = other_players.players[respawn_peer_id]
-    respawn_player.position = data["position"]
-    respawn_player.health = data["health"]
-    respawn_player.i_frames = data["i_frames"]
-
-    Multiplayer.send_to_all_clients({
-      "type": "player_respawn",
-      "peer_id": respawn_peer_id,
-      "position": respawn_player.position,
-      "health": respawn_player.health,
-      "i_frames": respawn_player.i_frames
     }, true)
 
 func _on_player_movement(from_peer_id: int, data: Dictionary) -> void: # host sided
@@ -150,6 +153,34 @@ func _on_player_movement(from_peer_id: int, data: Dictionary) -> void: # host si
     if other_peer_id == from_peer_id:
       continue
     Multiplayer.send_to_client(other_peer_id, send_to_clients)
+
+func respawn() -> void:
+  health = max_health
+  respawn_time = 3.0
+
+  position = Vector2(
+    randf_range(-arena.size.x / 2, arena.size.x / 2),
+    randf_range(-arena.size.y / 2, arena.size.y / 2)
+  )
+
+  velocity = Vector2.ZERO
+  i_frames = 1.5
+  last_hit_by = null
+
+  for idx in range(abilities.size()):
+    abilities[idx] = wanted_abilities[idx].new(arena, self)
+
+  var respawn_data = {
+    "type": "player_respawn",
+    "peer_id": peer_id,
+    "position": position,
+    "health": health,
+    "i_frames": i_frames,
+  }
+  if Multiplayer.is_host:
+    Multiplayer.send_to_all_clients(respawn_data, true)
+  elif Multiplayer.is_client:
+    Multiplayer.send_to_host(respawn_data, true)
 
 func update(delta: float) -> void:
   var input_vector = Vector2.ZERO
@@ -230,40 +261,15 @@ func update(delta: float) -> void:
 
   if health <= 0:
     health = 0
-    respawn_time -= delta
-
     velocity = Vector2.ZERO
     position = Vector2(arena.size.x + 100, arena.size.y + 100)
 
-    if respawn_time <= 0:
-      health = max_health
-      respawn_time = 3.0
-
-      position = Vector2(
-        randf_range(-arena.size.x / 2, arena.size.x / 2),
-        randf_range(-arena.size.y / 2, arena.size.y / 2)
-      )
-
-      velocity = Vector2.ZERO
-      i_frames = 1.5
-      last_hit_by = null
-
-    if Multiplayer.is_client:
-      Multiplayer.send_to_host({
-        "type": "player_respawn",
-        "peer_id": peer_id,
-        "position": position,
-        "health": health,
-        "i_frames": i_frames,
-      }, true)
-    elif Multiplayer.is_host:
-      Multiplayer.send_to_all_clients({
-        "type": "player_respawn",
-        "peer_id": peer_id,
-        "position": position,
-        "health": health,
-        "i_frames": i_frames,
-      }, true)
+    # Only the owner of this player decides when and where it respawns;
+    # everyone else waits for the player_respawn message.
+    if is_client or is_bot:
+      respawn_time -= delta
+      if respawn_time <= 0:
+        respawn()
 
   var cooldowns = []
   for ability in abilities:

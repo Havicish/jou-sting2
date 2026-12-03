@@ -14,7 +14,11 @@ var corner_radius: float = 12.0
 var outline_thickness: float = 2.0
 var text_size: int = 24
 var padding: float = 12.0
+
+## Callback for when the selected option changes. Callback signature: func(index: int, label: String) -> void
 var on_change: Callable
+
+static var open_dropdown: Dropdown = null
 
 var color_bg: Color = Color(1, 1, 1)
 var color_bg_hover: Color = Color(0.7, 0.7, 0.7)
@@ -107,6 +111,15 @@ func update(_delta: float, viewport: Viewport) -> void:
     is_open = false
     return
 
+  if open_dropdown and open_dropdown != self:
+    is_open = false
+    return
+  if is_open:
+    open_dropdown = self
+  else:
+    if open_dropdown == self:
+      open_dropdown = null
+
   var mouse_pos = viewport.get_mouse_position() - viewport.get_visible_rect().size / 2
   hovered = _main_rect().has_point(mouse_pos)
   hovered_option = _compute_hovered_option(mouse_pos)
@@ -141,8 +154,24 @@ func _draw_chevron(canvas, center: Vector2, is_expanded: bool) -> void:
   canvas.draw_line(left, mid, color_text, 2.0)
   canvas.draw_line(mid, right, color_text, 2.0)
 
+func select_index(index: int) -> void:
+  if index < 0 or index >= options.size():
+    return
+  selected_index = index
+  if on_change:
+    on_change.call(selected_index, get_selected_text())
+
+func select_option(option: String) -> void:
+  for i in range(options.size()):
+    if str(options[i]) == option:
+      select_index(i)
+      return
+
 func render(canvas) -> void:
   if not canvas:
+    return
+
+  if disabled:
     return
 
   var main_color = color_bg

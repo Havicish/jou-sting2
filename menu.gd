@@ -24,15 +24,11 @@ func _init(_viewport: Viewport) -> void:
   dropdown = Dropdown.new()
   dropdown.position = Vector2(-100, -25)
   dropdown.options = ["Room Stuff", "Abilities", "Settings"]
-  dropdown.on_change = Callable(self, "_on_dropdown_changed")
   dropdown.name = "Main Dropdown"
   objects.append(dropdown)
 
   objects.append(RoomStuffMenu.new())
   objects.append(MAbilitiesMenu.new())
-
-func _on_dropdown_changed(index: int, label: String) -> void:
-  print("Dropdown changed: ", index, label)
 
 func update(delta: float) -> void:
   if Input.is_key_pressed(toggle_menu_key) and not last_button_down:

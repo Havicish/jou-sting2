@@ -58,6 +58,10 @@ func _on_host_left(info: Dictionary) -> void:
 func _on_disconnected(info: Dictionary) -> void:
   print("Disconnected from room.")
   print(info)
+  # Forget any peer id we were holding for the main player; wait_for_client_peer_id() registers the next one.
+  for peer_id in players.keys():
+    if players[peer_id] == Main.player:
+      players.erase(peer_id)
   for player in players.values():
     if player.is_client:
       continue

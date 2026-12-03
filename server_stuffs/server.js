@@ -703,6 +703,8 @@ wss.on("connection", (socket) => {
 		const client = clients.get(clientId);
 		if (client) {
 			client.lastMessageAt = Date.now();
+			// Any message proves the connection is alive, even if a pong got delayed.
+			client.missedPongs = 0;
 		}
 		handleMessage(clientId, data);
 	});

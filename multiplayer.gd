@@ -381,7 +381,14 @@ func start_as_client(room_code: String) -> bool:
   if not _join_result_ready:
     _complete_join_attempt(false, "Join failed: timed out waiting for server response.")
 
-  return _join_result_success
+  var joined := _join_result_success
+
+  # A failed join must not leave us connected to the signaling server: that would keep a peer id with no room.
+  # Drop the connection so own_peer_id goes back to 0 (a new id is handed out the next time we connect).
+  if not joined and own_peer_id != 0:
+    disconnect_from_room("join_failed")
+
+  return joined
 
 
 ## Leaves the current room and resets everything, so you can call start_as_host() or start_as_client() again.

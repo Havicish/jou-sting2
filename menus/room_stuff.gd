@@ -110,8 +110,8 @@ func _on_join_code_entered(code: String) -> void:
   print("Joining room with code: ", code)
   var joined: bool = await Multiplayer.start_as_client(code)
 
-  # If the server was unreachable, _on_disconnected already showed a message and cleared _busy.
-  if not joined and _busy:
+  # A failed join disconnects, so _on_disconnected has already cleared _busy; always show the message.
+  if not joined:
     _show_status("Couldn't join that room")
   _busy = false
 
