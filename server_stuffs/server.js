@@ -662,6 +662,9 @@ function handleMessage(clientId, rawData) {
 		case "log":
 			handleClientLog(clientId, payload);
 			break;
+		case "keepalive":
+			// Only exists to keep the connection from going idle; receiving it already reset the heartbeat counter.
+			break;
 		default:
 			logEvent("unknown_message_type", {
 				peerId: clientId,

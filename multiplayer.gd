@@ -84,6 +84,10 @@ var _seen_transport_message_ids: Dictionary = {}
 var _expected_next_message_ids_by_peer: Dictionary = {}
 var _ordered_incoming_messages: Dictionary = {}
 var _webrtc_reconnect_cooldown: float = 0.0
+# Proxies (Cloudflare tunnels, Codespaces, ...) close a WebSocket that is quiet for ~100s. Once WebRTC is up, signaling
+# goes quiet, so we send a tiny message regularly to keep it open (otherwise the host's room closes after ~100s).
+var signaling_keepalive_seconds: float = 25.0
+var _signaling_keepalive_timer: float = 0.0
 var _webrtc_reconnect_interval: float = 2.5
 var _last_logged_peer_state: Dictionary = {}
 # Events that get copied to the signaling server's log (see _forward_to_server). Never includes TURN usernames or passwords.
@@ -144,6 +148,12 @@ func _process(_delta: float) -> void:
     # A message above may have reset the connection, so check again before looking at the socket.
     if _signal_connected and _socket.get_ready_state() == WebSocketPeer.STATE_CLOSED:
       _on_signaling_lost()
+
+    if _signal_connected and _socket.get_ready_state() == WebSocketPeer.STATE_OPEN:
+      _signaling_keepalive_timer += _delta
+      if _signaling_keepalive_timer >= signaling_keepalive_seconds:
+        _signaling_keepalive_timer = 0.0
+        _send_signal({"type": "keepalive"})
 
   _update_webrtc_reconnects(_delta)
 
